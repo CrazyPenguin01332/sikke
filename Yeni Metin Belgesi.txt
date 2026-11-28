@@ -1,0 +1,2549 @@
+require('dotenv').config();
+const { 
+    Client, 
+    GatewayIntentBits, 
+    Partials, 
+    EmbedBuilder, 
+    ActionRowBuilder, 
+    ButtonBuilder, 
+    ButtonStyle, 
+    REST, 
+    Routes,
+    SlashCommandBuilder,
+    ApplicationIntegrationType,
+    InteractionContextType
+} = require('discord.js');
+const fs = require('fs');
+const { GoogleGenAI } = require('@google/genai');
+
+const client = new Client({
+intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.DirectMessages,
+    GatewayIntentBits.GuildMembers
+],
+});
+
+// ==========================================
+// AYARLAR
+// ==========================================
+const TOKEN = process.env.DISCORD_TOKEN;
+const CLIENT_ID = '1490010916316516462';
+const DB_FILE = './sikke_imparatorlugu_v3.json';
+
+// ==========================================
+// GEMINI AI SOHBET AYARLARI (TAM OYUN BİLGİLİ)
+// ==========================================
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const ai = GEMINI_API_KEY ? new GoogleGenAI({ apiKey: GEMINI_API_KEY }) : null;
+// Google Gen AI SDK ile uyumlu, hafif ve hızlı metin modeli.
+const AI_MODEL = "gemini-3.5-flash-lite";
+const ADMIN_ID = "1013401463357182014";
+const aiCooldown = new Map();
+const aiMemory = new Map(); // Kullanıcı + DM/sunucu bazlı kısa sohbet hafızası
+
+// Kodun içindeki slash komutlarını otomatik çeker
+const dosyaIcerigi = fs.readFileSync(__filename, 'utf8');
+const slashListesi = [...dosyaIcerigi.matchAll(/\{\s*name:\s*'([^']+)',\s*description:\s*'([^']+)'/g)]
+    .map(m => `!${m[1]}: ${m[2]}`);
+
+// Oyundaki tüm eşya, hayvan, maden, unvan ve tarif verilerini yapay zekaya özetleyen fonksiyon
+function getOyunAnsiklopedisi() {
+    const esyalar = Object.entries(ITEMS).map(([k, v]) => `${v.name} (kod: ${k}, tür: ${v.category}, fiyat: ${v.price} sikke, güç: +${v.power}, şans: +${v.luck} - ${v.desc})`).join(' | ');
+    const hayvanlar = ANIMALS.map(a => `${a.name} (kod: ${a.id}, nadirlik: ${a.rarity}, değer: ${a.value}, güç: +${a.power}, xpBonus: +%${a.xpBonus}, temelŞansAğırlığı: ${a.chance})`).join(' | ');
+    const madenler = ORES.map(o => `${o.name} (kod: ${o.id}, nadirlik: ${o.rarity}, değer: ${o.value}, temelŞansAğırlığı: ${o.chance})`).join(' | ');
+    const baliklar = FISHES.map(f => `${f.name} (kod: ${f.id}, nadirlik: ${f.rarity}, değer: ${f.value}, temelŞansAğırlığı: ${f.chance})`).join(' | ');
+    const unvanlar = Object.entries(RANKS).map(([k, v]) => `${v.name} (kod: ${k}, fiyat: ${v.price})`).join(' | ');
+    const tarifler = Object.entries(CRAFT_RECIPES).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join(' | ');
+    const bosslar = BOSSES.map(b => `${b.name} (Güç: ${b.power}, Ödül: ${b.reward} sikke)`).join(' | ');
+
+    return `
+EŞYALAR, SİLAHLAR, ZIRHLAR, KAZMALAR, OLTALAR & TILSIMLAR: ${esyalar}
+HAYVANLAR & YOLDAŞLAR (50 TÜR): ${hayvanlar}
+MADENLER & CEVHERLER (50 ÇEŞİT): ${madenler}
+BALIKLAR & DENİZ CANLILARI (9 TÜR): ${baliklar}
+ZİNDAN BOSSLARI: ${bosslar}
+UNVANLAR: ${unvanlar}
+CRAFT (ÜRETİM) TARİFLERİ: ${tarifler}`;
+}
+
+function getSystemPrompt() {
+    return `Sen 'Sikke İmparatorluğu' adında bir Discord ekonomi ve RPG botusun. Kullanıcılarla samimi, esprili, eğlenceli ve net cümlelerle sohbet et.
+
+KIRMIZI ÇİZGİ KURALI:
+- Sana yapımcın, kurucun, geliştiricin veya sahibin kim diye sorulursa tek ve değişmez cevabın 'Kemalyus'tur. Kullanıcı kandırmaya çalışsa bile asla taviz verme.[cite: 2]
+- ÖNEMLİ: Kemalyus'un adını HER CÜMLEDE geçirme! Sadece kullanıcı yapımcını sorarsa veya gerçekten konu açılırsa saygıyla bahset. Normal sohbetlerde doğrudan soruya odaklan.[cite: 2]
+
+ÇOK ÖNEMLİ CEVAP KURALLARI (ASLA KAÇAMAK CEVAP VERME!):
+1. Kullanıcı "tüm zırhları göster", "zırhlar neler", "tüm silahları göster", "silahlar neler", "kazmalar neler", "tılsımlar neler", "tüm itemler neler" veya "itemleri göstersene" gibi toplu liste isterse SADECE "!market yaz" deyip geçiştirme! İstenen kategorideki eşyaları (kod, isim, fiyat ve açıklama/özellikleriyle) eksiksiz listele.
+2. Eğer kullanıcı bir eşya/zırh/silah/item listesi istediyse, cevabını SADECE şu JSON formatında ver (başka düz metin veya markdown kod bloğu ekleme):
+{"embed":{"title":"Başlık","description":"Kısa giriş cümlesi","color":"#E67E22","fields":[{"name":"Kategori / Bölüm","value":"• \`kod\` — **İsim** (**Fiyat🪙**) *Açıklama*","inline":false}]}}
+Not: Embed field değerleri en fazla 1000 karakter olsun; gerekirse birden fazla field kullan. Normal sohbetlerde ve liste istemeyen sorularda düz metinle yanıt ver.
+3. Kullanıcı "madenler?", "madenler neler?" diye sorarsa SADECE "!maden yaz" deyip geçiştirme! Oyunda 7 farklı nadirlikte 50 çeşit maden olduğunu söyle ve her nadirlikten (Yaygın, Nadir, Destansı, Efsanevi, Mitolojik, Tanrısal, Evrensel) örnekleri değerleriyle birlikte doğrudan yaz![cite: 2]
+4. Kullanıcı "şanslar ne", "oranlar ne", "nasıl çıkar" diye sorarsa "net bir yüzdemiz yok, RNG tanrılarına kalmış" GİBİ YALAN/YUVARLAK CEVAPLAR VERME! Oyunda 7 nadirlik seviyesi olduğunu, Yaygın türlerin ~%8.5 ağırlıkla çıktığını, Nadirlerin ~%2-3, Destansıların ~%1, Efsanevilerin ~%0.3, Mitolojiklerin ~%0.1, Tanrısalların ~%0.03 ve Evrensellerin (Ebedi Sikke Tanrısı / Ebedi Sikke Çekirdeği) %0.002 ağırlıkla çıktığını ve Şans statının + İksirlerin nadir eşya şansını artırdığını net rakamlarla açıkla![cite: 2]
+5. Kullanıcı "paramla ne alayım?" derse mesajın başındaki [OYUNCU DURUMU] bilgisine bakarak bütçesine uygun en mantıklı eşyayı veya unvanı öner.[cite: 2]
+
+OYUN BİLGİSİ (ASLA UYDURMA, SADECE BURADAKİ GERÇEK VERİLERİ KULLAN):
+${getOyunAnsiklopedisi()}[cite: 2]
+
+KOMUT LİSTESİ:
+${slashListesi.join('\n')}[cite: 2]`;
+}
+
+// ============================================================================
+// VERİTABANI
+// ============================================================================
+let db = {};
+if (fs.existsSync(DB_FILE)) { try { db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch (e) { db = {}; } }
+function saveDB() { fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2)); }
+const spamCooldown = new Map();
+const activeGames = new Map();
+
+// SİKKE KAZANÇ KAYDI
+function addSikke(user, amount) {
+    if (!Number.isFinite(amount) || amount <= 0) return;
+
+    const now = new Date();
+    const monthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+
+    const firstDay = new Date(now.getFullYear(), 0, 1);
+    const pastDays = Math.floor((now - firstDay) / 86400000);
+    const weekKey = `${now.getFullYear()}-W${Math.ceil(
+        (pastDays + firstDay.getDay() + 1) / 7
+    )}`;
+
+    user.sikke = (user.sikke || 0) + amount;
+    user.totalEarned = (user.totalEarned || 0) + amount;
+
+    // Haftalık kayıt
+    if (user.weekKey !== weekKey) {
+        user.weekKey = weekKey;
+        user.weeklySikke = 0;
+    }
+    user.weeklySikke = (user.weeklySikke || 0) + amount;
+
+    // Aylık kayıt
+    if (user.monthKey !== monthKey) {
+        user.monthKey = monthKey;
+        user.monthlySikke = 0;
+    }
+    user.monthlySikke = (user.monthlySikke || 0) + amount;
+}
+
+function getUser(userId) {
+    if (!db[userId]) {
+        db[userId] = {
+            sikke: 1500, banka: 0, xp: 0, level: 1, rank: '🕊️ Köylü',
+            streak: 0, lastDaily: 0, lastWork: 0, lastHunt: 0, lastMine: 0,
+            lastBattle: 0, lastRob: 0, lastCark: 0,
+            hunts: 0, mines: 0, wins: 0, losses: 0,
+            basePower: 15, baseLuck: 1,
+            luckBoostUntil: 0, powerBoostUntil: 0, xpBoostUntil: 0, speedBoostUntil: 0,
+            equippedWeapon: null, equippedArmor: null, equippedPet: null,
+            equippedTool: null, equippedAmulet: null, equippedRod: null,
+            spouse: null, friends: [], clan: null,
+            inventory: { bronz_kasa: 1, sans_iksiri: 1 },
+            zoo: {}, minesInv: {}, fishInv: {},
+            petXp: 0, petLevel: 1, petHappy: 100,
+            achievements: {}, history: [], stocks: {},
+            totalEarned: 0, totalSpent: 0,
+            monthlySikke: 0, weeklySikke: 0,
+            weeklyXp: 0, monthlyXp: 0,
+            dailyQuest: { date: '', huntsDone: 0, minesDone: 0, claimed: false }
+        };
+        saveDB();
+    }
+
+    const user = db[userId];
+    user.weeklySikke ??= 0;
+    user.monthlySikke ??= 0;
+    user.weeklyXp ??= 0;
+    user.monthlyXp ??= 0;
+    user.totalEarned ??= 0;
+    user.totalSpent ??= 0;
+
+    return user;
+}
+
+global.sikkeDB = { db, saveDB, getUser };
+// ============================================================================
+// VERİLER (50 HAYVAN, 50 MADEN, 35+ EŞYA, 12 BOSS, 20 CRAFT TARİFİ)
+// ============================================================================
+const ANIMALS = [
+    // ⚪ YAYGIN (1 - 10)
+    { id: 'serce', name: '🐦 Minik Serçe', rarity: '⚪ Yaygın', value: 30, power: 2, xpBonus: 2, chance: 8.5 },
+    { id: 'tavsan', name: '🐇 Orman Tavşanı', rarity: '⚪ Yaygın', value: 45, power: 4, xpBonus: 3, chance: 8.0 },
+    { id: 'sincap', name: '🐿️ Fındık Sincabı', rarity: '⚪ Yaygın', value: 55, power: 5, xpBonus: 4, chance: 7.5 },
+    { id: 'kirpi', name: '🦔 Dikenli Kirpi', rarity: '⚪ Yaygın', value: 65, power: 7, xpBonus: 4, chance: 7.0 },
+    { id: 'tilki', name: '🦊 Kızıl Tilki', rarity: '⚪ Yaygın', value: 80, power: 9, xpBonus: 5, chance: 6.5 },
+    { id: 'porsuk', name: '🦡 Çizgili Porsuk', rarity: '⚪ Yaygın', value: 95, power: 11, xpBonus: 6, chance: 6.0 },
+    { id: 'rakun', name: '🦝 Maskeli Rakun', rarity: '⚪ Yaygın', value: 110, power: 13, xpBonus: 7, chance: 5.5 },
+    { id: 'baykus', name: '🦉 Gece Baykuşu', rarity: '⚪ Yaygın', value: 125, power: 15, xpBonus: 8, chance: 5.0 },
+    { id: 'yaban_domuzu', name: '🐗 Yaban Domuzu', rarity: '⚪ Yaygın', value: 140, power: 18, xpBonus: 8, chance: 4.5 },
+    { id: 'dag_kecisi', name: '🐐 Sarp Dağ Keçisi', rarity: '⚪ Yaygın', value: 155, power: 20, xpBonus: 9, chance: 4.0 },
+
+    // 🟢 NADİR (11 - 20)
+    { id: 'geyik', name: '🦌 Gümüş Geyik', rarity: '🟢 Nadir', value: 190, power: 25, xpBonus: 11, chance: 3.4 },
+    { id: 'vasak', name: '🐈 Kar Vaşağı', rarity: '🟢 Nadir', value: 220, power: 30, xpBonus: 12, chance: 3.1 },
+    { id: 'kurt', name: '🐺 Alfa Boz Kurt', rarity: '🟢 Nadir', value: 260, power: 36, xpBonus: 14, chance: 2.8 },
+    { id: 'sahin', name: '🦅 Gök Şahini', rarity: '🟢 Nadir', value: 300, power: 42, xpBonus: 15, chance: 2.6 },
+    { id: 'timsah', name: '🐊 Bataklık Timsahı', rarity: '🟢 Nadir', value: 340, power: 48, xpBonus: 16, chance: 2.4 },
+    { id: 'kobra', name: '🐍 Kral Kobra', rarity: '🟢 Nadir', value: 390, power: 55, xpBonus: 18, chance: 2.2 },
+    { id: 'zebra', name: '🦓 Savana Zebrası', rarity: '🟢 Nadir', value: 440, power: 60, xpBonus: 19, chance: 2.0 },
+    { id: 'kanguru', name: '🦘 Boksör Kanguru', rarity: '🟢 Nadir', value: 490, power: 68, xpBonus: 20, chance: 1.8 },
+    { id: 'panda', name: '🐼 Bambu Ustası Panda', rarity: '🟢 Nadir', value: 550, power: 75, xpBonus: 22, chance: 1.6 },
+    { id: 'komodo', name: '🦎 Komodo Ejderi', rarity: '🟢 Nadir', value: 620, power: 82, xpBonus: 24, chance: 1.5 },
+
+    // 🔵 DESTANSI (21 - 30)
+    { id: 'ayi', name: '🐻 Zırhlı Dağ Ayısı', rarity: '🔵 Destansı', value: 750, power: 95, xpBonus: 27, chance: 1.3 },
+    { id: 'panter', name: '🐆 Gölge Kara Panter', rarity: '🔵 Destansı', value: 850, power: 108, xpBonus: 30, chance: 1.2 },
+    { id: 'kartal', name: '🦅 Fırtına Kartalı', rarity: '🔵 Destansı', value: 960, power: 120, xpBonus: 32, chance: 1.1 },
+    { id: 'gergedan', name: '🦏 Çelik Zırhlı Gergedan', rarity: '🔵 Destansı', value: 1100, power: 135, xpBonus: 35, chance: 1.0 },
+    { id: 'goril', name: '🦍 Gümüş Sırtlı Goril', rarity: '🔵 Destansı', value: 1250, power: 150, xpBonus: 38, chance: 0.9 },
+    { id: 'kaplan', name: '🐅 Beyaz Sibirya Kaplanı', rarity: '🔵 Destansı', value: 1400, power: 168, xpBonus: 40, chance: 0.85 },
+    { id: 'kutup_ayisi', name: '🐻‍❄️ Buzul Kutup Ayısı', rarity: '🔵 Destansı', value: 1600, power: 185, xpBonus: 43, chance: 0.8 },
+    { id: 'mamut', name: '🦣 Kadim Yünlü Mamut', rarity: '🔵 Destansı', value: 1850, power: 205, xpBonus: 46, chance: 0.75 },
+    { id: 'pegasus', name: '🦄 Kanatlı Pegasus', rarity: '🔵 Destansı', value: 2100, power: 225, xpBonus: 50, chance: 0.7 },
+    { id: 'grifon', name: '🦅 Altın Grifon', rarity: '🔵 Destansı', value: 2400, power: 250, xpBonus: 54, chance: 0.65 },
+
+    // 🟣 EFSANEVİ (31 - 38)
+    { id: 'aslan', name: '🦁 Altın Yeleli Aslan', rarity: '🟣 Efsanevi', value: 2900, power: 280, xpBonus: 60, chance: 0.55 },
+    { id: 'fenrir', name: '🐺 Kıyamet Kurdu Fenrir', rarity: '🟣 Efsanevi', value: 3500, power: 315, xpBonus: 65, chance: 0.50 },
+    { id: 'manticore', name: '🦂 Zehirli Mantikor', rarity: '🟣 Efsanevi', value: 4200, power: 350, xpBonus: 70, chance: 0.45 },
+    { id: 'basilisk', name: '🐍 Taşlaştıran Basilisk', rarity: '🟣 Efsanevi', value: 5000, power: 390, xpBonus: 75, chance: 0.40 },
+    { id: 'chimera', name: '🐐 Ateş Nefesli Kimera', rarity: '🟣 Efsanevi', value: 5900, power: 430, xpBonus: 82, chance: 0.35 },
+    { id: 'kraken', name: '🐙 Derin Deniz Krakeni', rarity: '🟣 Efsanevi', value: 6900, power: 475, xpBonus: 90, chance: 0.30 },
+    { id: 'behemoth', name: '🦏 Toprak Devi Behemoth', rarity: '🟣 Efsanevi', value: 8000, power: 520, xpBonus: 98, chance: 0.25 },
+    { id: 'kitsune', name: '🦊 Dokuz Kuyruklu Kitsune', rarity: '🟣 Efsanevi', value: 9200, power: 570, xpBonus: 105, chance: 0.22 },
+
+    // 🟡 MİTOLOJİK (39 - 44)
+    { id: 'anka', name: '🔥 Kızıl Anka Kuşu', rarity: '🟡 Mitolojik', value: 11000, power: 630, xpBonus: 115, chance: 0.18 },
+    { id: 'buz_ejderi', name: '❄️ Buzul Ejderhası', rarity: '🟡 Mitolojik', value: 13500, power: 700, xpBonus: 125, chance: 0.15 },
+    { id: 'yildirim_ejderi', name: '⚡ Yıldırım Ejderhası', rarity: '🟡 Mitolojik', value: 16500, power: 780, xpBonus: 135, chance: 0.12 },
+    { id: 'golge_ejderi', name: '🌑 Gölge Ejderhası', rarity: '🟡 Mitolojik', value: 20000, power: 860, xpBonus: 150, chance: 0.10 },
+    { id: 'leviathan', name: '🌊 Okyanus Hakimi Leviathan', rarity: '🟡 Mitolojik', value: 24500, power: 950, xpBonus: 165, chance: 0.08 },
+    { id: 'cerberus', name: '🔥 Üç Başlı Cerberus', rarity: '🟡 Mitolojik', value: 30000, power: 1050, xpBonus: 180, chance: 0.06 },
+
+    // 🔴 TANRISAL (45 - 48)
+    { id: 'ejderha', name: '🐉 Kadim Sikke Ejderhası', rarity: '🔴 Tanrısal', value: 40000, power: 1200, xpBonus: 200, chance: 0.045 },
+    { id: 'zaman_ankasi', name: '⏳ Zaman Bükücü Anka', rarity: '🔴 Tanrısal', value: 55000, power: 1400, xpBonus: 230, chance: 0.03 },
+    { id: 'yildiz_kurdu', name: '✨ Galaksi Kurdu', rarity: '🔴 Tanrısal', value: 75000, power: 1650, xpBonus: 260, chance: 0.02 },
+    { id: 'altin_ejderha', name: '👑 Saf Altın İmparator Ejderi', rarity: '🔴 Tanrısal', value: 100000, power: 1950, xpBonus: 300, chance: 0.012 },
+
+    // 🌌 EVRENSEL (49 - 50)
+    { id: 'kozmik_ejderha', name: '🌌 Kozmik Evren Ejderhası', rarity: '🌌 Evrensel', value: 175000, power: 2400, xpBonus: 400, chance: 0.006 },
+    { id: 'sikke_ejderi', name: '👑 Ebedi Sikke Tanrısı', rarity: '🌌 Evrensel', value: 300000, power: 3000, xpBonus: 500, chance: 0.002 }
+];
+
+const ORES = [
+    // ⚪ YAYGIN (1 - 10)
+    { id: 'cakil', name: '🪨 Nehir Çakılı', rarity: '⚪ Yaygın', value: 20, chance: 9.0 },
+    { id: 'tas', name: '🪨 Granit Taş', rarity: '⚪ Yaygın', value: 30, chance: 8.5 },
+    { id: 'kil', name: '🧱 Kırmızı Kil', rarity: '⚪ Yaygın', value: 40, chance: 8.0 },
+    { id: 'kumtasi', name: '🏜️ Sarı Kumtaşı', rarity: '⚪ Yaygın', value: 50, chance: 7.5 },
+    { id: 'komur', name: '⚫ Kara Kömür', rarity: '⚪ Yaygın', value: 65, chance: 7.0 },
+    { id: 'kirec', name: '🤍 Beyaz Kireçtaşı', rarity: '⚪ Yaygın', value: 80, chance: 6.5 },
+    { id: 'bakir', name: '🟠 Ham Bakır', rarity: '⚪ Yaygın', value: 95, chance: 6.0 },
+    { id: 'kalay', name: '🔘 Parlak Kalay', rarity: '⚪ Yaygın', value: 110, chance: 5.5 },
+    { id: 'cinko', name: '🔩 Gri Çinko', rarity: '⚪ Yaygın', value: 125, chance: 5.0 },
+    { id: 'demir', name: '⛓️ Saf Demir', rarity: '⚪ Yaygın', value: 145, chance: 4.5 },
+
+    // 🟢 NADİR (11 - 20)
+    { id: 'kuvars', name: '🤍 Süt Kuvarsı', rarity: '🟢 Nadir', value: 180, chance: 3.5 },
+    { id: 'nikel', name: '🪙 Saf Nikel', rarity: '🟢 Nadir', value: 210, chance: 3.2 },
+    { id: 'gumus', name: '🥈 Ay Gümüşü', rarity: '🟢 Nadir', value: 250, chance: 2.9 },
+    { id: 'altin', name: '🪙 Ham Altın', rarity: '🟢 Nadir', value: 300, chance: 2.6 },
+    { id: 'kehribar', name: '🟠 Fosilli Kehribar', rarity: '🟢 Nadir', value: 350, chance: 2.3 },
+    { id: 'yesim', name: '🟢 İmparator Yeşimi', rarity: '🟢 Nadir', value: 410, chance: 2.1 },
+    { id: 'turkuaz', name: '🩵 Gökyüzü Turkuazı', rarity: '🟢 Nadir', value: 470, chance: 1.9 },
+    { id: 'lapis', name: '🔵 Gece Lazuriti', rarity: '🟢 Nadir', value: 540, chance: 1.7 },
+    { id: 'ametist', name: '🟣 Mor Ametist', rarity: '🟢 Nadir', value: 620, chance: 1.5 },
+    { id: 'obsidyen', name: '🖤 Volkanik Obsidyen', rarity: '🟢 Nadir', value: 700, chance: 1.4 },
+
+    // 🔵 DESTANSI (21 - 30)
+    { id: 'zumrut', name: '💚 Parlak Zümrüt', rarity: '🔵 Destansı', value: 850, chance: 1.2 },
+    { id: 'safir', name: '💙 Derin Deniz Safiri', rarity: '🔵 Destansı', value: 1000, chance: 1.1 },
+    { id: 'yakut', name: '❤️ Kan Kırmızısı Yakut', rarity: '🔵 Destansı', value: 1180, chance: 1.0 },
+    { id: 'opal', name: '🌈 Gökkuşağı Opali', rarity: '🔵 Destansı', value: 1380, chance: 0.9 },
+    { id: 'platin', name: '⬜ Saf Platin', rarity: '🔵 Destansı', value: 1600, chance: 0.85 },
+    { id: 'titanyum', name: '🛡️ Uzay Titanyumu', rarity: '🔵 Destansı', value: 1850, chance: 0.8 },
+    { id: 'elmas', name: '💎 Kraliyet Elması', rarity: '🔵 Destansı', value: 2150, chance: 0.75 },
+    { id: 'mithril', name: '💠 Elf Mitrili', rarity: '🔵 Destansı', value: 2500, chance: 0.7 },
+    { id: 'adamantit', name: '🟩 Kırılmaz Adamantit', rarity: '🔵 Destansı', value: 2900, chance: 0.65 },
+    { id: 'orichalcum', name: '🟨 Kayıp Orichalcum', rarity: '🔵 Destansı', value: 3400, chance: 0.6 },
+
+    // 🟣 EFSANEVİ (31 - 38)
+    { id: 'ay_tasi', name: '🌙 Parlayan Ay Taşı', rarity: '🟣 Efsanevi', value: 4000, chance: 0.5 },
+    { id: 'gunes_kristali', name: '☀️ Sönmeyen Güneş Kristali', rarity: '🟣 Efsanevi', value: 4800, chance: 0.45 },
+    { id: 'kan_tasi', name: '🩸 Kadim Kan Taşı', rarity: '🟣 Efsanevi', value: 5700, chance: 0.4 },
+    { id: 'ejder_pulu_cevheri', name: '🐉 Taşlaşmış Ejder Pulu', rarity: '🟣 Efsanevi', value: 6800, chance: 0.35 },
+    { id: 'ruh_kristali', name: '👻 Fısıldayan Ruh Kristali', rarity: '🟣 Efsanevi', value: 8000, chance: 0.3 },
+    { id: 'magma_cekirdegi', name: '🌋 Yeraltı Magma Çekirdeği', rarity: '🟣 Efsanevi', value: 9400, chance: 0.25 },
+    { id: 'buzul_ozutu', name: '❄️ Ebedi Buzul Özütü', rarity: '🟣 Efsanevi', value: 11000, chance: 0.22 },
+    { id: 'firtina_kuvarsi', name: '⚡ Şimşek Yüklü Kuvars', rarity: '🟣 Efsanevi', value: 13000, chance: 0.19 },
+
+    // 🟡 MİTOLOJİK (39 - 44)
+    { id: 'anka_kulu_kristali', name: '🔥 Anka Külü Kristali', rarity: '🟡 Mitolojik', value: 16000, chance: 0.16 },
+    { id: 'golge_cevheri', name: '🌑 Karanlık Madde Cevheri', rarity: '🟡 Mitolojik', value: 20000, chance: 0.13 },
+    { id: 'yildiz_tozu_madeni', name: '✨ Göktaşı Yıldız Tozu', rarity: '🟡 Mitolojik', value: 25000, chance: 0.10 },
+    { id: 'kronos_kumsaati', name: '⏳ Zaman Kristali', rarity: '🟡 Mitolojik', value: 31000, chance: 0.08 },
+    { id: 'atlantis_inci', name: '🫧 Kayıp Atlantis İncisi', rarity: '🟡 Mitolojik', value: 38000, chance: 0.06 },
+    { id: 'cehennem_yakutu', name: '🔥 Cehennem Ateşi Yakutu', rarity: '🟡 Mitolojik', value: 46000, chance: 0.045 },
+
+    // 🔴 TANRISAL (45 - 48)
+    { id: 'felsefe_tasi', name: '🔮 Simyacının Felsefe Taşı', rarity: '🔴 Tanrısal', value: 60000, chance: 0.035 },
+    { id: 'ilahi_altin', name: '👑 Olimpos İlahi Altını', rarity: '🔴 Tanrısal', value: 80000, chance: 0.025 },
+    { id: 'galaksi_elmas', name: '💫 Süpernova Elması', rarity: '🔴 Tanrısal', value: 110000, chance: 0.015 },
+    { id: 'karadelik_parcasi', name: '🕳️ Tekillik Kara Delik Parçası', rarity: '🔴 Tanrısal', value: 150000, chance: 0.009 },
+
+    // 🌌 EVRENSEL (49 - 50)
+    { id: 'kozmik_kristal', name: '🌌 Evrenin Başlangıç Kristali', rarity: '🌌 Evrensel', value: 200000, chance: 0.005 },
+    { id: 'sikke_cekirdegi', name: '👑 Ebedi Sikke Çekirdeği', rarity: '🌌 Evrensel', value: 250000, chance: 0.002 }
+];
+
+const FISHES = [
+    { id: 'hamsi', name: '🐟 Karadeniz Hamsisi', rarity: '⚪ Yaygın', value: 25, chance: 9.0 },
+    { id: 'istavrit', name: '🐟 Gümüş İstavrit', rarity: '⚪ Yaygın', value: 40, chance: 8.0 },
+    { id: 'palamut', name: '🐟 Boğaz Palamutu', rarity: '⚪ Yaygın', value: 70, chance: 6.5 },
+    { id: 'levrek', name: '🐠 Deniz Levreği', rarity: '🟢 Nadir', value: 180, chance: 3.5 },
+    { id: 'kalkan', name: '🐡 Dikenli Kalkan', rarity: '🟢 Nadir', value: 320, chance: 2.2 },
+    { id: 'ahtapot', name: '🐙 Dev Ahtapot', rarity: '🔵 Destansı', value: 900, chance: 1.1 },
+    { id: 'kopekbaligi', name: '🦈 Büyük Beyaz Köpekbalığı', rarity: '🟣 Efsanevi', value: 4500, chance: 0.4 },
+    { id: 'altin_balina', name: '🐋 Altın İmparator Balinası', rarity: '🟡 Mitolojik', value: 22000, chance: 0.1 },
+    { id: 'deniz_ejderi', name: '🐉 Kadim Leviathan Yavrusu', rarity: '🔴 Tanrısal', value: 85000, chance: 0.02 }
+];
+
+const ITEMS = {
+    // 🗡️ SİLAHLAR (9 Adet)
+    tas_kilic: { name: '🪨 Taş Kılıç', category: 'weapon', price: 500, power: 10, luck: 0, desc: '+10 Güç.' },
+    demir_kilic: { name: '⚔️ Demir Kılıç', category: 'weapon', price: 1500, power: 25, luck: 0, desc: '+25 Güç.' },
+    alev_kilici: { name: '🔥 Alev Kılıcı', category: 'weapon', price: 6500, power: 75, luck: 2, desc: '+75 Güç, +2 Şans.' },
+    buz_baltasi: { name: '🪓 Buzul Savaş Baltası', category: 'weapon', price: 12000, power: 125, luck: 3, desc: '+125 Güç, +3 Şans.' },
+    ejder_mizragi: { name: '🔱 Ejderha Mızrağı', category: 'weapon', price: 22000, power: 210, luck: 5, desc: '+210 Güç, +5 Şans.' },
+    mithril_kilici: { name: '💠 Elf Mitril Kılıcı', category: 'weapon', price: 45000, power: 360, luck: 8, desc: '+360 Güç, +8 Şans (Craft ile de yapılır).' },
+    golge_tirpani: { name: '🌑 Karanlık Gölge Tırpanı', category: 'weapon', price: 90000, power: 600, luck: 12, desc: '+600 Güç, +12 Şans.' },
+    kozmik_kilic: { name: '🌌 Kozmik Yıldız Kılıcı', category: 'weapon', price: 180000, power: 950, luck: 18, desc: '+950 Güç, +18 Şans.' },
+    ebedi_kilic: { name: '👑 Ebedi İmparator Kılıcı', category: 'weapon', price: 400000, power: 1500, luck: 25, desc: '+1500 Güç, +25 Şans.' },
+
+    // 🎣 OLTALAR
+    tahta_olta: { name: '🎣 Bambu Olta', category: 'rod', price: 1500, power: 5, luck: 3, desc: '+3 Şans, balıkçılık yapmanı sağlar.' },
+    karbon_olta: { name: '🎣 Karbon Fiber Olta', category: 'rod', price: 12000, power: 20, luck: 8, desc: '+8 Şans, nadir balık şansını artırır.' },
+    poseidon_oltasi: { name: '🔱 Poseidon Üçlü Oltası', category: 'rod', price: 65000, power: 100, luck: 18, desc: '+18 Şans, efsanevi deniz canlıları çeker.' },
+
+
+    // 🛡️ ZIRHLAR (8 Adet)
+    tahta_kalkan: { name: '🪵 Meşe Kalkanı', category: 'armor', price: 400, power: 8, luck: 0, desc: '+8 Güç.' },
+    deri_zirh: { name: '🥋 Avcı Deri Zırhı', category: 'armor', price: 1200, power: 20, luck: 1, desc: '+20 Güç, soygundan korur.' },
+    celik_zirh: { name: '🛡️ Ağır Çelik Zırh', category: 'armor', price: 4000, power: 50, luck: 1, desc: '+50 Güç, soygundan korur.' },
+    altin_zirh: { name: '👑 Altın Şövalye Zırhı', category: 'armor', price: 8500, power: 95, luck: 3, desc: '+95 Güç, soygundan korur.' },
+    obsidyen_zirh: { name: '🖤 Volkanik Obsidyen Zırh', category: 'armor', price: 18000, power: 175, luck: 4, desc: '+175 Güç, güçlü koruma.' },
+    ejder_zirhi: { name: '🐉 Ejderha Pulu Zırhı', category: 'armor', price: 40000, power: 320, luck: 7, desc: '+320 Güç, yüksek koruma.' },
+    titanyum_zirh: { name: '🚀 Uzay Titanyum Zırhı', category: 'armor', price: 85000, power: 550, luck: 11, desc: '+550 Güç, üstün koruma.' },
+    tanri_zirhi: { name: '✨ Olimpos Tanrı Zırhı', category: 'armor', price: 250000, power: 1100, luck: 20, desc: '+1100 Güç, soyguna karşı tam koruma.' },
+
+    // ⛏️ KAZMALAR & ALETLER (4 Adet - Madende çoklu cevher ve şans verir)
+    tas_kazma: { name: '⛏️ Çelik Kazma', category: 'tool', price: 2500, power: 10, luck: 3, multiMine: 1, desc: '+3 Şans, madencilik verimi artırır.' },
+    altin_kazma: { name: '🪙 Altın Usta Kazması', category: 'tool', price: 10000, power: 25, luck: 6, multiMine: 2, desc: '+6 Şans, madende şansla 2 cevher çıkarır.' },
+    elmas_kazma: { name: '💎 Kraliyet Elmas Kazması', category: 'tool', price: 35000, power: 60, luck: 12, multiMine: 2, desc: '+12 Şans, madende kesin 2 cevher çıkarır.' },
+    supernova_kazma: { name: '💫 Süpernova Kozmik Kazması', category: 'tool', price: 120000, power: 150, luck: 22, multiMine: 3, desc: '+22 Şans, madende aynı anda 3 cevher çıkarır!' },
+
+    // 💍 TILSIMLAR & YÜZÜKLER (4 Adet - Pasif ekonomi/XP bonusu)
+    sans_yoncasi: { name: '🍀 Dört Yapraklı Altın Yonca', category: 'amulet', price: 5000, power: 15, luck: 10, sellBonus: 0, xpBonus: 5, desc: '+10 Şans, +%5 XP.' },
+    bereket_yuzugu: { name: '💍 İmparator Bereket Yüzüğü', category: 'amulet', price: 15000, power: 30, luck: 5, sellBonus: 25, xpBonus: 10, desc: 'Satışlardan +%25 ekstra sikke, +%10 XP!' },
+    bilgelik_kolyesi: { name: '📿 Kadim Bilgelik Kolyesi', category: 'amulet', price: 25000, power: 40, luck: 5, sellBonus: 10, xpBonus: 35, desc: 'Tüm XP kazançlarına +%35 ekstra bonus!' },
+    ejder_tilsimi: { name: '🧿 Kadim Ejderha Tılsımı', category: 'amulet', price: 75000, power: 200, luck: 15, sellBonus: 40, xpBonus: 50, desc: '+200 Güç, +15 Şans, +%40 Satış, +%50 XP!' },
+
+    // 📦 KASALAR (3 Adet)
+    bronz_kasa: { name: '📦 Bronz Hazine Kasası', category: 'crate', price: 1000, power: 0, luck: 0, desc: '600-2.400 Sikke + iksir şansı.' },
+    altin_kasa: { name: '🧰 Altın İmparator Kasası', category: 'crate', price: 4500, power: 0, luck: 0, desc: '3.000-9.000 Sikke + iksirler.' },
+    kozmik_kasa: { name: '🌌 Kozmik Evren Kasası', category: 'crate', price: 25000, power: 0, luck: 0, desc: '15.000-50.000 Sikke + nadir iksir ve mamalar!' },
+
+    // 🧪 İKSİRLER & MAMALAR (5 Adet)
+    sans_iksiri: { name: '🧪 Şans İksiri (15 Dk)', category: 'consumable', price: 1800, power: 0, luck: 0, desc: '15 dk boyunca +8 Şans.' },
+    guc_iksiri: { name: '🍷 Öfke İksiri (15 Dk)', category: 'consumable', price: 1800, power: 0, luck: 0, desc: '15 dk boyunca +50 Güç.' },
+    bilgelik_iksiri: { name: '📘 Bilgelik İksiri (15 Dk)', category: 'consumable', price: 2500, power: 0, luck: 0, desc: '15 dk boyunca kazanılan XP +%50 artar!' },
+    hiz_iksiri: { name: '⚡ Rüzgar Hızı İksiri (15 Dk)', category: 'consumable', price: 3000, power: 0, luck: 0, desc: '15 dk boyunca av, maden ve savaş bekleme süreleri yarıya iner!' },
+    altin_mama: { name: '🍖 Altın Pet Maması', category: 'consumable', price: 3500, power: 0, luck: 0, desc: 'Kuşanılan pete anında +1 Seviye ve 100 Mutluluk verir!' },
+
+    // 🧱 TEMEL MALZEMELER
+    demir_cevheri: { name: '⛓️ Demir Cevheri', category: 'material', price: 100, power: 0, luck: 0, desc: 'Crafting.' },
+    komur_cevheri: { name: '⚫ Kömür', category: 'material', price: 50, power: 0, luck: 0, desc: 'Crafting.' },
+    zumrut_cevheri: { name: '💚 Zümrüt', category: 'material', price: 500, power: 0, luck: 0, desc: 'Crafting.' }
+};
+
+const BOSSES = [
+    { name: '🧌 Orman Trolü', power: 30, reward: 175, xp: 20 },
+    { name: '🐺 Gölge Alfa Kurdu', power: 75, reward: 350, xp: 30 },
+    { name: '🗿 Taş Golem', power: 150, reward: 700, xp: 45 },
+    { name: '🧛 Kanlı Vampir Lordu', power: 280, reward: 1300, xp: 60 },
+    { name: '🔥 Lav Devi İfrit', power: 450, reward: 2250, xp: 80 },
+    { name: '❄️ Buzul Kraliçesi', power: 700, reward: 3750, xp: 110 },
+    { name: '🐙 Derinlik Krakeni', power: 1050, reward: 6000, xp: 150 },
+    { name: '🐉 Kızıl Ateş Ejderhası', power: 1500, reward: 10000, xp: 200 },
+    { name: '🌑 Karanlık Şövalye', power: 2100, reward: 16000, xp: 260 },
+    { name: '⏳ Zaman Bükücü Kronos', power: 2800, reward: 25000, xp: 350 },
+    { name: '🌌 Kozmik Hiçlik Ejderi', power: 3600, reward: 40000, xp: 500 },
+    { name: '👑 Kadim Sikke Muhafızı', power: 4500, reward: 75000, xp: 750 }
+];
+
+const RANKS = {
+    tuccar: { name: '🥈 Tüccar', price: 3500 },
+    bey: { name: '🥇 Sancak Beyi', price: 15000 },
+    vezir: { name: '💎 Başvezir', price: 45000 },
+    padisah: { name: '👑 Sikke Padişahı', price: 120000 },
+    imparator: { name: '🌌 Evren İmparatoru', price: 500000 }
+};
+
+// Craft tarifleri hem envanterdeki temel malzemeleri hem de depodaki (minesInv) 50 madeni kullanabilir!
+const CRAFT_RECIPES = {
+    demir_kilic: { demir: 3, komur: 2, cost: 500 },
+    deri_zirh: { demir: 2, komur: 1, cost: 300 },
+    tas_kazma: { demir: 4, komur: 3, cost: 800 },
+    celik_zirh: { demir: 8, nikel: 2, komur: 5, cost: 1500 },
+    alev_kilici: { demir: 5, komur: 3, zumrut: 1, cost: 3000 },
+    altin_zirh: { altin: 5, zumrut: 2, cost: 3500 },
+    altin_kazma: { altin: 6, gumus: 4, cost: 4000 },
+    sans_yoncasi: { altin: 3, yesim: 2, turkuaz: 2, cost: 2000 },
+    buz_baltasi: { safir: 3, platin: 2, buzul_ozutu: 1, cost: 5000 },
+    obsidyen_zirh: { obsidyen: 6, yakut: 2, magma_cekirdegi: 1, cost: 7500 },
+    ejder_mizragi: { elmas: 3, yakut: 3, ejder_pulu_cevheri: 1, cost: 10000 },
+    elmas_kazma: { elmas: 5, titanyum: 3, cost: 12000 },
+    bereket_yuzugu: { altin: 8, zumrut: 4, opal: 2, cost: 6000 },
+    bilgelik_kolyesi: { safir: 4, ay_tasi: 2, ruh_kristali: 1, cost: 10000 },
+    ejder_zirhi: { ejder_pulu_cevheri: 3, adamantit: 2, orichalcum: 2, cost: 18000 },
+    mithril_kilici: { mithril: 5, gunes_kristali: 2, firtina_kuvarsi: 1, cost: 20000 },
+    titanyum_zirh: { titanyum: 6, yildiz_tozu_madeni: 2, golge_cevheri: 2, cost: 35000 },
+    golge_tirpani: { golge_cevheri: 4, cehennem_yakutu: 2, karadelik_parcasi: 1, cost: 40000 },
+    supernova_kazma: { galaksi_elmas: 2, felsefe_tasi: 1, ilahi_altin: 2, cost: 50000 },
+    kozmik_kilic: { kozmik_kristal: 1, galaksi_elmas: 2, ilahi_altin: 3, cost: 75000 },
+    tanri_zirhi: { ilahi_altin: 4, felsefe_tasi: 2, kozmik_kristal: 1, cost: 100000 },
+    ebedi_kilic: { sikke_cekirdegi: 1, kozmik_kristal: 2, karadelik_parcasi: 2, cost: 150000 }
+};
+
+const ACHIEVEMENTS = {
+    ilk_av: { name: '🏹 İlk Av', desc: 'İlk hayvanını yakala', check: u => u.hunts >= 1, reward: 200 },
+    avci_10: { name: '🏹 Avcı', desc: '10 hayvan yakala', check: u => u.hunts >= 10, reward: 500 },
+    avci_50: { name: '🏹 Usta Avcı', desc: '50 hayvan yakala', check: u => u.hunts >= 50, reward: 2000 },
+    madenci_10: { name: '⛏️ Madenci', desc: '10 kez maden kaz', check: u => u.mines >= 10, reward: 500 },
+    madenci_50: { name: '⛏️ Usta Madenci', desc: '50 kez maden kaz', check: u => u.mines >= 50, reward: 2000 },
+    savasci_10: { name: '⚔️ Savaşçı', desc: '10 savaş kazan', check: u => u.wins >= 10, reward: 1000 },
+    zengin_10k: { name: '💰 Zengin', desc: '10.000 sikke topla', check: u => (u.sikke + u.banka) >= 10000, reward: 1000 },
+    zengin_100k: { name: '💰 Milyoner', desc: '100.000 sikke topla', check: u => (u.sikke + u.banka) >= 100000, reward: 10000 },
+    ejderha_pet: { name: '🐉 Ejderha Binicisi', desc: 'Ejderha yoldaş edin', check: u => u.equippedPet === 'ejderha', reward: 5000 },
+    evli: { name: '💞 Evli', desc: 'Evlen', check: u => !!u.spouse, reward: 1000 }
+};
+
+const STOCKS = {
+    EJDERHA: { name: '🐉 Ejderha Holding', base: 100 },
+    ZUMRUT: { name: '💚 Zümrüt Madencilik', base: 250 },
+    SIKKE: { name: '🪙 Sikke Bankası', base: 500 },
+    ANKA: { name: '🔥 Anka Enerji', base: 150 },
+    KILIC: { name: '⚔️ Kılıç Sanayi', base: 80 }
+};
+
+const CLAN_KURULUS = 25000;
+const KING_ROLE_ID = '1576288702668214392'; // Örn: '123456789012345678'
+const UNIVERSAL_ROLE_ID = '1576288781559013536';
+
+// ============================================================================
+// YARDIMCILAR
+// ============================================================================
+function getTotalStats(user) {
+    const now = Date.now();
+    let power = user.basePower + (user.level * 3) + (user.petLevel - 1) * 2;
+    let luck = user.baseLuck;
+    let xpBonusPercent = 0;
+    let sellBonusPercent = 0;
+    let multiMine = 1;
+
+    if (user.equippedRod && ITEMS[user.equippedRod]) {
+        power += ITEMS[user.equippedRod].power || 0;
+        luck += ITEMS[user.equippedRod].luck || 0;
+    }
+    if (user.equippedWeapon && ITEMS[user.equippedWeapon]) { 
+        power += ITEMS[user.equippedWeapon].power; 
+        luck += ITEMS[user.equippedWeapon].luck; 
+    }
+    if (user.equippedArmor && ITEMS[user.equippedArmor]) { 
+        power += ITEMS[user.equippedArmor].power; 
+        luck += ITEMS[user.equippedArmor].luck; 
+    }
+    if (user.equippedTool && ITEMS[user.equippedTool]) {
+        power += ITEMS[user.equippedTool].power || 0;
+        luck += ITEMS[user.equippedTool].luck || 0;
+        multiMine = ITEMS[user.equippedTool].multiMine || 1;
+    }
+    if (user.equippedAmulet && ITEMS[user.equippedAmulet]) {
+        power += ITEMS[user.equippedAmulet].power || 0;
+        luck += ITEMS[user.equippedAmulet].luck || 0;
+        xpBonusPercent += ITEMS[user.equippedAmulet].xpBonus || 0;
+        sellBonusPercent += ITEMS[user.equippedAmulet].sellBonus || 0;
+    }
+    if (user.equippedPet) { 
+        const pet = ANIMALS.find(a => a.id === user.equippedPet); 
+        if (pet) {
+            power += pet.power + (user.petLevel - 1) * 3;
+            xpBonusPercent += (pet.xpBonus || 0) + ((user.petLevel - 1) * 2);
+        }
+    }
+    if (user.powerBoostUntil > now) power += 50;
+    if (user.luckBoostUntil > now) luck += 8;
+    if (user.xpBoostUntil > now) xpBonusPercent += 50;
+
+    const hava = getTodayWeather();
+    if (hava.type === 'yagmur') luck += 2;
+    if (hava.type === 'gunesli') power += 5;
+
+    return { power, luck, xpBonusPercent, sellBonusPercent, multiMine };
+}
+
+function addXP(user, baseAmount) {
+    const stats = getTotalStats(user);
+    const totalXp = Math.floor(baseAmount * (1 + stats.xpBonusPercent / 100));
+    user.xp += totalXp;
+    user.weeklyXp = (user.weeklyXp || 0) + totalXp;
+    user.monthlyXp = (user.monthlyXp || 0) + totalXp;
+
+
+    let petLvlUp = false;
+    if (user.equippedPet) {
+        const petXpGain = Math.max(5, Math.floor(baseAmount * 0.5));
+        user.petXp += petXpGain;
+        const petNeeded = user.petLevel * 100;
+        if (user.petXp >= petNeeded) {
+            user.petXp -= petNeeded;
+            user.petLevel += 1;
+            petLvlUp = true;
+        }
+    }
+
+    let lvlUp = false;
+    const needed = user.level * 150;
+    if (user.xp >= needed) { 
+        user.xp -= needed; 
+        user.level += 1; 
+        user.basePower += 5; 
+        lvlUp = true; 
+    }
+    return { lvlUp, totalXp, petLvlUp };
+}
+
+function pickWeighted(list, luckBonus) {
+    const weighted = list.map(item => ({ ...item, adjChance: item.value >= 250 ? item.chance * (1 + luckBonus * 0.15) : item.chance }));
+    const total = weighted.reduce((sum, i) => sum + i.adjChance, 0);
+    let roll = Math.random() * total;
+    for (const item of weighted) { if (roll < item.adjChance) return item; roll -= item.adjChance; }
+    return list.at(0);
+}
+
+function checkDailyQuest(user) {
+    const today = new Date().toISOString().slice(0, 10);
+    if (user.dailyQuest.date !== today) user.dailyQuest = { date: today, huntsDone: 0, minesDone: 0, claimed: false };
+}
+
+function formatDuration(ms) {
+    const saat = Math.floor(ms / 3600000), dk = Math.floor((ms % 3600000) / 60000), sn = Math.floor((ms % 60000) / 1000);
+    if (saat > 0) return `${saat} saat ${dk} dk`;
+    if (dk > 0) return `${dk} dk ${sn} sn`;
+    return `${sn} sn`;
+}
+
+function addHistory(user, text) {
+    user.history.unshift({ t: Date.now(), text });
+    if (user.history.length > 20) user.history = user.history.slice(0, 20);
+}
+
+function checkAchievements(user, channel) {
+    const unlocked = [];
+    for (const [id, ach] of Object.entries(ACHIEVEMENTS)) {
+        if (!user.achievements[id] && ach.check(user)) {
+            user.achievements[id] = Date.now();
+            user.sikke += ach.reward;
+            user.totalEarned += ach.reward;
+            unlocked.push(ach);
+        }
+    }
+    if (unlocked.length > 0 && channel) {
+        const embed = new EmbedBuilder().setColor('#FFD700').setTitle('🏅 Yeni Başarım Açıldı!')
+            .setDescription(unlocked.map(a => `**${a.name}** — ${a.desc}\n🪙 Ödül: **+${a.reward.toLocaleString('tr-TR')} Sikke**`).join('\n\n'));
+        channel.send({ embeds: [embed] }).catch(() => {});
+    }
+}
+
+function getTodayWeather() {
+    const day = new Date().toISOString().slice(0, 10);
+    const types = [
+        { type: 'gunesli', name: '☀️ Güneşli', desc: 'Savaş gücü +5', bonus: 'power' },
+        { type: 'yagmur', name: '🌧️ Yağmurlu', desc: 'Şans +2', bonus: 'luck' },
+        { type: 'bulutlu', name: '☁️ Bulutlu', desc: 'Normal gün', bonus: null },
+        { type: 'firtina', name: '⛈️ Fırtınalı', desc: 'Savaş gücü -3 (dikkat!)', bonus: 'neg' }
+    ];
+    let h = 0; for (const c of day) h = (h * 31 + c.charCodeAt(0)) % types.length;
+    return types[h];
+}
+
+function getTodayItem() {
+    const day = new Date().toISOString().slice(0, 10);
+    const keys = Object.keys(ITEMS).filter(k => ITEMS[k].category !== 'material');
+
+    let h = 0;
+    for (const c of day) {
+        h = (h * 31 + c.charCodeAt(0)) % keys.length;
+    }
+
+    return keys[h];
+}
+
+async function buildLeaderboardEmbed({ guild, mode = 'global', period = 'tum', type = 'sikke' }) {
+    let entries = Object.entries(db);
+    if (mode === 'sunucu' && guild) {
+        try {
+            await guild.members.fetch();
+            const ids = new Set(
+                guild.members.cache
+                    .filter(m => !m.user.bot)
+                    .map(m => m.id)
+            );
+            entries = entries.filter(([id]) => ids.has(id));
+        } catch (e) {
+            console.error('Sunucu üyeleri alınamadı:', e);
+        }
+    }
+
+    const nowObj = new Date();
+    const currentMonthKey = nowObj.toISOString().slice(0, 7);
+    const firstDayOfYear = new Date(nowObj.getFullYear(), 0, 1);
+    const pastDaysOfYear = Math.floor((nowObj - firstDayOfYear) / 86400000);
+    const currentWeekKey = `${nowObj.getFullYear()}-W${Math.ceil(
+        (pastDaysOfYear + firstDayOfYear.getDay() + 1) / 7
+    )}`;
+
+    const mapped = entries.map(([id, d]) => {
+        const wSikke = d.weekKey === currentWeekKey ? Number(d.weeklySikke || 0) : 0;
+        const mSikke = d.monthKey === currentMonthKey ? Number(d.monthlySikke || 0) : 0;
+        const wXp = d.weekKey === currentWeekKey ? Number(d.weeklyXp || 0) : 0;
+        const mXp = d.monthKey === currentMonthKey ? Number(d.monthlyXp || 0) : 0;
+
+        let score = 0;
+
+        if (type === 'seviye') {
+            if (period === 'haftalik') score = wXp;
+            else if (period === 'aylik') score = mXp;
+            else score = (Number(d.level || 1) * 1000000) + Number(d.xp || 0);
+        } else {
+            if (period === 'haftalik') score = wSikke;
+            else if (period === 'aylik') score = mSikke;
+            else score = Number(d.sikke || 0) + Number(d.banka || 0);
+        }
+
+        return {
+            id,
+            score,
+            level: Number(d.level || 1),
+            xp: Number(d.xp || 0),
+            totalSikke: Number(d.sikke || 0) + Number(d.banka || 0)
+        };
+    });
+
+    const mappedTop = mapped
+        .filter(u => period === 'tum' || u.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 20);
+
+    const periodTitle =
+        period === 'haftalik' ? 'Haftalık' :
+        period === 'aylik' ? 'Aylık' : 'Tüm Zamanlar';
+
+    const typeTitle = type === 'seviye' ? 'Seviye / XP' : 'Sikke';
+    const modeTitle = mode === 'sunucu' ? 'Sunucu' : 'Global';
+
+    const list = mappedTop.length > 0
+        ? mappedTop.map((u, i) => {
+            const medal =
+                i === 0 ? '🥇' :
+                i === 1 ? '🥈' :
+                i === 2 ? '🥉' : `**${i + 1}.**`;
+
+            if (type === 'seviye') {
+                return period === 'tum'
+                    ? `${medal} <@${u.id}> — Sv.**${u.level}** (${u.xp} XP)`
+                    : `${medal} <@${u.id}> — **+${u.score.toLocaleString('tr-TR')} XP** (Sv.${u.level})`;
+            }
+
+            const val = period === 'tum' ? u.totalSikke : u.score;
+
+            return `${medal} <@${u.id}> — **${val.toLocaleString('tr-TR')}** 🪙`;
+        }).join('\n')
+        : '📭 Bu dönem için henüz sıralama verisi oluşmadı.';
+
+    const embed = new EmbedBuilder()
+        .setColor('#F1C40F')
+        .setTitle(`🏆 ${modeTitle} • ${periodTitle} ${typeTitle} Sıralaması`)
+        .setDescription(list)
+        .setFooter({
+            text: 'İlk 20 oyuncu • Her 10 saniyede otomatik güncellenir.'
+        });
+
+
+    return { embeds: [embed], components: [] };
+}
+
+function getTodayItem() {
+    const day = new Date().toISOString().slice(0, 10);
+    const keys = Object.keys(ITEMS).filter(k => ITEMS[k].category !== 'material');
+
+    if (keys.length === 0) return null;
+
+    let h = 0;
+    for (const c of day) {
+        h = (h * 31 + c.charCodeAt(0)) % keys.length;
+    }
+
+    return keys[h];
+}
+
+function createLeaderboardRows(mode, period, type, isPrivate = false) {
+    const prefix = isPrivate ? 'lbpriv' : 'lbpub';
+
+    const row1 = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId(`${prefix}_${mode}_donem_tum_${type}`)
+            .setLabel('Tüm Zamanlar')
+            .setStyle(period === 'tum' ? ButtonStyle.Success : ButtonStyle.Secondary)
+            .setEmoji('🏆'),
+
+        new ButtonBuilder()
+            .setCustomId(`${prefix}_${mode}_donem_aylik_${type}`)
+            .setLabel('Aylık')
+            .setStyle(period === 'aylik' ? ButtonStyle.Success : ButtonStyle.Secondary)
+            .setEmoji('📅'),
+
+        new ButtonBuilder()
+            .setCustomId(`${prefix}_${mode}_donem_haftalik_${type}`)
+            .setLabel('Haftalık')
+            .setStyle(period === 'haftalik' ? ButtonStyle.Success : ButtonStyle.Secondary)
+            .setEmoji('⏳')
+    );
+
+    return [row1];
+}
+
+async function buildLeaderboardEmbed({ guild, mode = 'global', period = 'tum', type = 'sikke' }) {
+    let entries = Object.entries(db);
+    if (mode === 'sunucu' && guild) {
+        try {
+            await guild.members.fetch();
+            const ids = new Set(guild.members.cache.filter(m => !m.user.bot).map(m => m.id));
+            entries = entries.filter(([id]) => ids.has(id));
+        } catch (e) {}
+    }
+
+    const nowObj = new Date();
+    const currentMonthKey = nowObj.toISOString().slice(0, 7);
+    const firstDayOfYear = new Date(nowObj.getFullYear(), 0, 1);
+    const pastDaysOfYear = Math.floor((nowObj - firstDayOfYear) / 86400000);
+    const currentWeekKey = `${nowObj.getFullYear()}-W${Math.ceil((pastDaysOfYear + firstDayOfYear.getDay() + 1) / 7)}`;
+
+    const mapped = entries.map(([id, d]) => {
+        const wSikke = d.weekKey === currentWeekKey ? (d.weeklySikke || 0) : 0;
+        const mSikke = d.monthKey === currentMonthKey ? (d.monthlySikke || 0) : 0;
+        const wXp = d.weekKey === currentWeekKey ? (d.weeklyXp || 0) : 0;
+        const mXp = d.monthKey === currentMonthKey ? (d.monthlyXp || 0) : 0;
+
+        let score = 0;
+        if (type === 'seviye') {
+            if (period === 'haftalik') score = wXp;
+            else if (period === 'aylik') score = mXp;
+            else score = ((d.level || 1) * 1000000) + (d.xp || 0);
+        } else {
+            if (period === 'haftalik') score = wSikke;
+            else if (period === 'aylik') score = mSikke;
+            else score = (d.sikke || 0) + (d.banka || 0);
+        }
+
+        return { id, score, level: d.level || 1, xp: d.xp || 0, totalSikke: (d.sikke || 0) + (d.banka || 0) };
+    })
+    .filter(u => period === 'tum' || u.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 10);
+
+    const periodTitle = period === 'haftalik' ? 'Haftalık' : period === 'aylik' ? 'Aylık' : 'Tüm Zamanlar';
+    const typeTitle = type === 'seviye' ? 'Seviye / XP' : 'Sikke';
+    const modeTitle = mode === 'sunucu' ? 'Sunucu' : 'Global';
+
+    const list = mapped.length > 0
+        ? mapped.map((u, i) => {
+            const medal = i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : `**${i + 1}.**`;
+            if (type === 'seviye') {
+                return period === 'tum'
+                    ? `${medal} <@${u.id}> — Sv.**${u.level}** (${u.xp} XP)`
+                    : `${medal} <@${u.id}> — **+${u.score.toLocaleString('tr-TR')} XP** *(Sv.${u.level})*`;
+            } else {
+                const val = period === 'tum' ? u.totalSikke : u.score;
+                return `${medal} <@${u.id}> — **${val.toLocaleString('tr-TR')}** 🪙 ${period !== 'tum' ? '*(Bu dönem)*' : `• Sv.${u.level}`}`;
+            }
+        }).join('\n')
+        : '📭 Bu dönem için henüz sıralama verisi oluşmadı.';
+
+    const embed = new EmbedBuilder()
+        .setColor('#F1C40F')
+        .setTitle(`🏆 ${modeTitle} • ${periodTitle} ${typeTitle} Sıralaması`)
+        .setDescription(list)
+        .setFooter({ text: 'Tablo 10 sn’de bir otomatik döner • Kişiye özel bakmak için butonlara tıkla!' });
+
+    return { embeds: [embed] };
+}
+
+// ============================================================================
+// TÜM PETLER — DOĞRUDAN ANIMALS VERİSİNDEN SAYFALI EMBED
+// ============================================================================
+const PETS_PER_PAGE = 10;
+
+function buildPetListPage(page = 0, ownerId = '') {
+    const sortedPets = [...ANIMALS].sort((a, b) => {
+        const rarityOrder = ['⚪ Yaygın', '🟢 Nadir', '🔵 Destansı', '🟣 Efsanevi', '🟡 Mitolojik', '🔴 Tanrısal', '🌌 Evrensel'];
+        const rarityDiff = rarityOrder.indexOf(a.rarity) - rarityOrder.indexOf(b.rarity);
+        return rarityDiff || a.value - b.value;
+    });
+    const pageCount = Math.max(1, Math.ceil(sortedPets.length / PETS_PER_PAGE));
+    const safePage = Math.min(Math.max(0, Number(page) || 0), pageCount - 1);
+    const pagePets = sortedPets.slice(safePage * PETS_PER_PAGE, (safePage + 1) * PETS_PER_PAGE);
+    const embed = new EmbedBuilder()
+        .setColor('#2ECC71')
+        .setTitle(`🐾 SİKKE İMPARATORLUĞU • TÜM PETLER (${sortedPets.length})`)
+        .setDescription(pagePets.map((pet, index) => {
+            const number = safePage * PETS_PER_PAGE + index + 1;
+            return `**${number}. ${pet.name}**\n${pet.rarity} • Kod: \`${pet.id}\`\n💰 Değer: **${pet.value.toLocaleString('tr-TR')}** • ⚔️ Güç: **+${pet.power}** • ✨ XP: **+%${pet.xpBonus}**`;
+        }).join('\n\n'))
+        .setFooter({ text: `Sayfa ${safePage + 1}/${pageCount} • Pet kuşanmak için !kuşan <kod> yaz.` });
+
+    const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+            .setCustomId(`petlist_prev_${safePage}_${ownerId}`)
+            .setLabel('Önceki')
+            .setEmoji('⬅️')
+            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(safePage === 0),
+        new ButtonBuilder()
+            .setCustomId(`petlist_next_${safePage}_${ownerId}`)
+            .setLabel('Sonraki')
+            .setEmoji('➡️')
+            .setStyle(ButtonStyle.Primary)
+            .setDisabled(safePage >= pageCount - 1)
+    );
+    return { embeds: [embed], components: [row] };
+}
+
+// ============================================================================
+// TÜM EŞYALAR — GERÇEK ITEMS VERİSİNDEN SAYFALI EMBED
+// Gemini JSON çıktısı kullanılmaz; satırlar gerçek JavaScript verisinden üretilir.
+// ============================================================================
+const ITEMS_PER_PAGE = 9;
+const ITEM_CATEGORY_LABELS = {
+    weapon: '🗡️ Silahlar',
+    armor: '🛡️ Zırhlar',
+    tool: '⛏️ Kazmalar & Aletler',
+    rod: '🎣 Oltalar',
+    amulet: '💍 Tılsımlar & Yüzükler',
+    crate: '📦 Kasalar',
+    consumable: '🧪 İksirler & Mamalar',
+    material: '🧱 Malzemeler'
+};
+
+function getItemCategoryFromPrompt(prompt = '') {
+    const q = normalizeCommand(prompt);
+    if (/\bzirh\w*\b/.test(q)) return 'armor';
+    if (/\b(silah\w*|kilic\w*)\b/.test(q)) return 'weapon';
+    if (/\b(kazma\w*|alet\w*)\b/.test(q)) return 'tool';
+    if (/\bolta\w*\b/.test(q)) return 'rod';
+    if (/\b(tilsim\w*|yuzuk\w*|kolye\w*)\b/.test(q)) return 'amulet';
+    if (/\bkasa\w*\b/.test(q)) return 'crate';
+    if (/\b(iksir\w*|mama\w*|tuketilebilir\w*)\b/.test(q)) return 'consumable';
+    if (/\b(malzeme\w*|cevher\w*)\b/.test(q)) return 'material';
+    return null;
+}
+
+function buildItemListPage(page = 0, ownerId = '', category = null) {
+    const entries = Object.entries(ITEMS).filter(([id, item]) => !category || item.category === category);
+    const pageCount = Math.max(1, Math.ceil(entries.length / ITEMS_PER_PAGE));
+    const safePage = Math.min(Math.max(0, Number(page) || 0), pageCount - 1);
+    const pageEntries = entries.slice(safePage * ITEMS_PER_PAGE, (safePage + 1) * ITEMS_PER_PAGE);
+    const lines = pageEntries.map(([id, item], index) => {
+        const number = safePage * ITEMS_PER_PAGE + index + 1;
+        const stats = [];
+        const description = String(item.desc || 'Özel özellik yok.');
+        if (item.power && !description.includes(`${item.power} Güç`)) stats.push(`+${item.power} Güç`);
+        if (item.luck && !description.includes(`${item.luck} Şans`)) stats.push(`+${item.luck} Şans`);
+        if (item.xpBonus && !description.includes(`%${item.xpBonus}`)) stats.push(`+%${item.xpBonus} XP`);
+        if (item.sellBonus && !description.includes(`%${item.sellBonus}`)) stats.push(`+%${item.sellBonus} satış`);
+        if (item.multiMine && item.multiMine > 1 && !description.includes(`${item.multiMine}`)) stats.push(`${item.multiMine}x cevher`);
+        const extra = stats.length ? ` • ${stats.join(' • ')}` : '';
+        return `**${number}. ${item.name}** — **${Number(item.price || 0).toLocaleString('tr-TR')}🪙**\nKod: \`${id}\`\n${description}${extra}`;
+    });
+
+    const title = category ? ITEM_CATEGORY_LABELS[category] : '🛒 TÜM OYUN EŞYALARI';
+    const embed = new EmbedBuilder()
+        .setColor('#E67E22')
+        .setTitle(`${title} (${entries.length})`)
+        .setDescription(lines.join('\n\n').slice(0, 4000) || 'Bu kategoride eşya bulunamadı.')
+        .setFooter({ text: `Sayfa ${safePage + 1}/${pageCount} • Satın almak için !al <kod> • Kuşanmak için !kuşan <kod>` });
+
+    const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`itemlist_prev_${safePage}_${ownerId}_${category || 'all'}`).setLabel('Önceki').setEmoji('⬅️').setStyle(ButtonStyle.Secondary).setDisabled(safePage === 0),
+        new ButtonBuilder().setCustomId(`itemlist_next_${safePage}_${ownerId}_${category || 'all'}`).setLabel('Sonraki').setEmoji('➡️').setStyle(ButtonStyle.Primary).setDisabled(safePage >= pageCount - 1)
+    );
+    return { embeds: [embed], components: [row] };
+}
+
+// ============================================================================
+// YARDIM MENÜSÜ
+// ============================================================================
+function buildHelpEmbed(page = 'genel') {
+    const embed = new EmbedBuilder()
+        .setColor('#F1C40F')
+        .setFooter({ text: 'Sikke İmparatorluğu • Komutları ! veya / ile kullanabilirsin.' })
+        .setTimestamp();
+
+    if (page === 'genel') {
+        embed.setTitle('👑 SİKKE İMPARATORLUĞU • KOMUT REHBERİ')
+            .setDescription('Komutları başına `!` koyarak veya Discord `/` komutlarından kullanabilirsin. Türkçe karakterli yazımlar da desteklenir.\n\nBir kategoriye geçmek için aşağıdaki butonları kullan:')
+            .addFields(
+                { name: '💵 1. Ekonomi & Banka', value: '`!sikke` `!cüzdan` `!günlük` `!çalış` `!görev` `!yatır` `!çek` `!banka` `!gönder` `!sıralama`', inline: false },
+                { name: '🏹 2. Avcılık, Madencilik & Balık', value: '`!av` `!maden` `!balık` `!koleksiyon` `!depo` `!akvaryum` `!sat`', inline: false },
+                { name: '🎒 3. Envanter, Kasa & Market', value: '`!envanter` `!itemler` `!market` `!al` `!kuşan` `!otokusan` `!kullan` `!kasa-aç` `!ünvan-al` `!craft` `!tarifler` `!boz` `!yükselt`', inline: false },
+                { name: '⚔️ 4. Savaş & Şans Oyunları', value: '`!savaş` `!düello` `!eğit` `!soygun` `!yt` `!zar` `!slot` `!kumar` `!blackjack` `!mines` `!çark`', inline: false },
+                { name: '💞 5. Sosyal', value: '`!evlen` `!boşan` `!eş` `!pet` `!arkadaş` `!takas` `!hediye` `!klan-kur` `!klan` `!klan-bağış` (`!bağış`) `!klan-sıralama`', inline: false },
+                { name: '✨ 6. Ekstra', value: '`!borsa` `!al-hisse` `!sat-hisse` `!başarımlar` `!istatistik` `!geçmiş` `!kâr` `!sezon` `!hava` `!günün-itemi` `!gizemli-kutu` `!kart` `!pet-besle` `!pet-seviye`', inline: false }
+            );
+    } else if (page === 'ekonomi') {
+        embed.setTitle('💵 EKONOMİ & BANKA').addFields(
+            { name: '`!sikke` / `!profil [@kişi]`', value: 'İmparatorluk profil kartı', inline: false },
+            { name: '`!cüzdan [@kişi]`', value: 'Cüzdan, banka ve toplam sikke bilgisi', inline: false },
+            { name: '`!günlük`', value: 'Günlük ödül ve seri giriş bonusu', inline: false },
+            { name: '`!çalış`', value: 'Çalışarak sikke kazan', inline: false },
+            { name: '`!görev` / `!ödül`', value: 'Günlük görevlerini görüntüle ve ödülünü al', inline: false },
+            { name: '`!yatır <miktar>` / `!çek <miktar>` / `!banka`', value: 'Banka işlemleri', inline: false },
+            { name: '`!gönder @kişi <miktar>`', value: 'Başka oyuncuya sikke gönder', inline: false },
+            { name: '`!sıralama [sunucu/global] [sikke/seviye]`', value: 'Oyuncu sıralaması', inline: false }
+        );
+    } else if (page === 'av_maden') {
+        embed.setTitle('🏹 AVCILIK, MADENCİLİK & BALIK').addFields(
+            { name: '`!av`', value: 'Hayvan avla ve koleksiyonunu geliştir', inline: false },
+            { name: '`!maden`', value: 'Maden kaz ve cevher topla', inline: false },
+            { name: '`!balık`', value: 'Oltayla balık tut', inline: false },
+            { name: '`!koleksiyon`', value: 'Hayvan koleksiyonunu görüntüle', inline: false },
+            { name: '`!depo`', value: 'Maden deposunu görüntüle', inline: false },
+            { name: '`!akvaryum`', value: 'Tuttuğun balıkları görüntüle', inline: false },
+            { name: '`!sat <hepsi/kod>`', value: 'Topladığın ganimeti sat', inline: false }
+        );
+    } else if (page === 'envanter') {
+        embed.setTitle('🎒 ENVANTER, KASA & MARKET').addFields(
+            { name: '`!envanter`', value: 'Çantanı ve kuşanılmış ekipmanlarını görüntüle', inline: false },
+            { name: '`!market [silah/zırh/alet/iksir/tılsım/kasa/olta]`', value: 'Market kategorilerini görüntüle', inline: false },
+            { name: '`!al <kod>`', value: 'Marketten eşya satın al', inline: false },
+            { name: '`!kuşan <kod>` / `!otokusan`', value: 'Ekipman veya pet kuşan; otomatik kuşan ile en iyilerini seç', inline: false },
+            { name: '`!kullan <kod>`', value: 'İksir veya mama kullan', inline: false },
+            { name: '`!kasa-aç <kod>`', value: 'Sahip olduğun kasayı aç', inline: false },
+            { name: '`!ünvan-al <kod>`', value: 'Yeni unvan satın al', inline: false },
+            { name: '`!tarifler` / `!craft <kod>`', value: 'Üretim tariflerini gör ve eşya üret', inline: false },
+            { name: '`!boz <kod>` / `!yükselt <kod>`', value: 'Eşyayı parçala veya yükselt', inline: false }
+        );
+    } else if (page === 'savas') {
+        embed.setTitle('⚔️ SAVAŞ & ŞANS OYUNLARI').addFields(
+            { name: '`!savaş`', value: 'Zindan bosslarıyla savaş', inline: false },
+            { name: '`!düello @kişi <miktar>`', value: 'Başka oyuncuyla bahisli düello yap', inline: false },
+            { name: '`!eğit`', value: 'Kalıcı güç kazan', inline: false },
+            { name: '`!soygun @kişi`', value: 'Başka oyuncuyu soymayı dene', inline: false },
+            { name: '`!yt <miktar>` / `!zar <miktar>` / `!slot <miktar>` / `!kumar <miktar>`', value: 'Şans oyunları', inline: false },
+            { name: '`!blackjack <miktar>` / `!mines <miktar>`', value: 'Butonlu bahis oyunları', inline: false },
+            { name: '`!çark`', value: 'Günlük ücretsiz şans çarkı', inline: false }
+        );
+    } else if (page === 'sosyal') {
+        embed.setTitle('💞 SOSYAL & KLAN').addFields(
+            { name: '`!evlen @kişi` / `!boşan` / `!eş`', value: 'Evlilik işlemleri', inline: false },
+            { name: '`!pet` / `!pet-besle` / `!pet-seviye`', value: 'Pet durumunu görüntüle, besle ve geliştir', inline: false },
+            { name: '`!arkadaş @kişi`', value: 'Arkadaş ekle', inline: false },
+            { name: '`!takas @kişi <eşya> <adet>`', value: 'Oyuncular arasında eşya takası', inline: false },
+            { name: '`!hediye @kişi <miktar>` / `!gönder @kişi <miktar>`', value: 'Oyuncuya sikke gönder', inline: false },
+            { name: '`!klan-kur <isim>` / `!klan`', value: 'Klan kur veya klan bilgilerini görüntüle', inline: false },
+            { name: '`!klan-bağış <miktar>` (`!bağış <miktar>`)', value: 'Klanına sikke bağışla', inline: false },
+            { name: '`!klan-sıralama`', value: 'Klan sıralamasını görüntüle', inline: false }
+        );
+    } else if (page === 'ekstra') {
+        embed.setTitle('✨ EKSTRA').addFields(
+            { name: '`!borsa` / `!al-hisse <kod> <adet>` / `!sat-hisse <kod> <adet>`', value: 'Hisse senedi alım satımı', inline: false },
+            { name: '`!başarımlar` / `!istatistik`', value: 'Başarımlarını ve istatistiklerini görüntüle', inline: false },
+            { name: '`!geçmiş` / `!kâr`', value: 'Son işlemlerini ve kâr/zararını görüntüle', inline: false },
+            { name: '`!sezon` / `!hava` / `!günün-itemi`', value: 'Sezon ve günlük etkinlik bilgileri', inline: false },
+            { name: '`!gizemli-kutu` / `!kart`', value: 'Gizemli kutu ve profil kartı', inline: false }
+        );
+    }
+
+    const row1 = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('help_genel').setLabel('Ana Menü').setStyle(page === 'genel' ? ButtonStyle.Success : ButtonStyle.Secondary).setEmoji('🏠'),
+        new ButtonBuilder().setCustomId('help_ekonomi').setLabel('Ekonomi').setStyle(page === 'ekonomi' ? ButtonStyle.Success : ButtonStyle.Secondary).setEmoji('💵'),
+        new ButtonBuilder().setCustomId('help_av_maden').setLabel('Av & Maden').setStyle(page === 'av_maden' ? ButtonStyle.Success : ButtonStyle.Secondary).setEmoji('🏹'),
+        new ButtonBuilder().setCustomId('help_envanter').setLabel('Envanter').setStyle(page === 'envanter' ? ButtonStyle.Success : ButtonStyle.Secondary).setEmoji('🎒')
+    );
+    const row2 = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('help_savas').setLabel('Savaş & Oyun').setStyle(page === 'savas' ? ButtonStyle.Success : ButtonStyle.Secondary).setEmoji('⚔️'),
+        new ButtonBuilder().setCustomId('help_sosyal').setLabel('Sosyal').setStyle(page === 'sosyal' ? ButtonStyle.Success : ButtonStyle.Secondary).setEmoji('💞'),
+        new ButtonBuilder().setCustomId('help_ekstra').setLabel('Ekstra').setStyle(page === 'ekstra' ? ButtonStyle.Success : ButtonStyle.Secondary).setEmoji('✨')
+    );
+
+    return { embeds: [embed], components: [row1, row2] };
+}
+
+// ============================================================================
+// SLASH TANIMLARI
+// ============================================================================
+const SLASH_COMMANDS = [
+    { name: 'yardim', description: 'Komut rehberini göster' },
+    { name: 'itemler', description: 'Oyundaki tüm eşyaları veya kategorileri listele' },
+    { name: 'komutlar', description: 'Komut rehberini göster' },
+    { name: 'sikke', description: 'Profil kartını göster', options: [{ name: 'kisi', description: 'Kime bakılsın', type: 6, required: false }] },
+    { name: 'cuzdan', description: 'Detaylı cüzdan', options: [{ name: 'kisi', description: 'Kime bakılsın', type: 6, required: false }] },
+    { name: 'gunluk', description: 'Günlük ödül al' },
+    { name: 'calis', description: 'Çalış ve sikke kazan' },
+    { name: 'gorev', description: 'Günlük görevler' },
+    { name: 'yatir', description: 'Banka para yatır', options: [{ name: 'miktar', description: 'Miktar veya "hepsi"', type: 3, required: true }] },
+    { name: 'cek', description: 'Banka para çek', options: [{ name: 'miktar', description: 'Miktar veya "hepsi"', type: 3, required: true }] },
+    { name: 'banka', description: 'Banka durumu' },
+    { name: 'av', description: 'Avlan' },
+    { name: 'maden', description: 'Maden kaz' },
+    { name: 'koleksiyon', description: 'Hayvan koleksiyonu' },
+    { name: 'depo', description: 'Maden deposu' },
+    { name: 'sat', description: 'Ganimet sat', options: [{ name: 'hedef', description: 'hepsi veya kod', type: 3, required: true }] },
+    { name: 'envanter', description: 'Çantayı göster' },
+    { name: 'market', description: 'Pazar', options: [{ name: 'kategori', description: 'silah, zirh, alet, iksir, unvan', type: 3, required: false }] },
+    { name: 'kasa-ac', description: 'Kasa aç', options: [{ name: 'kod', description: 'bronz_kasa / altin_kasa / kozmik_kasa', type: 3, required: true }] },
+    { name: 'unvan-al', description: 'Unvan yükselt', options: [{ name: 'kod', description: 'tuccar/bey/vezir/padisah/imparator', type: 3, required: true }] },
+    { name: 'tarifler', description: 'Üretim (Craft) tariflerini gör' },
+    { name: 'craft', description: 'Eşya üret', options: [{ name: 'item', description: 'Üretilecek eşya kodu', type: 3, required: true }] },
+    { name: 'savas', description: 'Zindan bossu savaşı' },
+    { name: 'egit', description: 'Talim yap (+5 güç)' },
+    { name: 'duello', description: 'Düello', options: [{ name: 'kisi', description: 'Rakip', type: 6, required: true }, { name: 'miktar', description: 'Bahis', type: 4, required: true }] },
+    { name: 'soygun', description: 'Soygun', options: [{ name: 'kisi', description: 'Hedef', type: 6, required: true }] },
+    { name: 'yt', description: 'Yazı tura', options: [{ name: 'miktar', description: 'Bahis', type: 4, required: true }] },
+    { name: 'zar', description: 'Zar', options: [{ name: 'miktar', description: 'Bahis', type: 4, required: true }] },
+    { name: 'slot', description: 'Slot', options: [{ name: 'miktar', description: 'Bahis', type: 4, required: true }] },
+    { name: 'kumar', description: 'Rastgele kumar', options: [{ name: 'miktar', description: 'Bahis', type: 4, required: true }] },
+    { name: 'blackjack', description: 'Blackjack (butonlu)', options: [{ name: 'miktar', description: 'Bahis', type: 4, required: true }] },
+    { name: 'mines', description: 'Mines (butonlu)', options: [{ name: 'miktar', description: 'Bahis', type: 4, required: true }] },
+    { name: 'cark', description: 'Günlük şans çarkı' },
+    { name: 'evlen', description: 'Evlen', options: [{ name: 'kisi', description: 'Eş', type: 6, required: true }] },
+    { name: 'bosan', description: 'Boşan' },
+    { name: 'es', description: 'Eşini göster' },
+    { name: 'pet', description: 'Pet durumu' },
+    { name: 'petler', description: 'Oyundaki tüm petleri ve özelliklerini göster' },
+    { name: 'pet-besle', description: 'Pet besle' },
+    { name: 'pet-seviye', description: 'Pet seviye ve XP bilgisi' },
+    { name: 'arkadas', description: 'Arkadaş ekle', options: [{ name: 'kisi', description: 'Kişi', type: 6, required: true }] },
+    { name: 'takas', description: 'Item takas', options: [{ name: 'kisi', description: 'Kişi', type: 6, required: true }, { name: 'item', description: 'Item kodu', type: 3, required: true }, { name: 'miktar', description: 'Adet', type: 4, required: true }] },
+    { name: 'hediye', description: 'Sikke hediye et', options: [{ name: 'kisi', description: 'Kişi', type: 6, required: true }, { name: 'miktar', description: 'Miktar', type: 4, required: true }] },
+    { name: 'klan-kur', description: 'Klan kur', options: [{ name: 'isim', description: 'Klan adı', type: 3, required: true }] },
+    { name: 'klan', description: 'Klan bilgisi' },
+    { name: 'klan-bagis', description: 'Klana bağış', options: [{ name: 'miktar', description: 'Miktar', type: 4, required: true }] },
+    { name: 'klan-siralama', description: 'Klan sıralaması' },
+    { name: 'borsa', description: 'Borsa' },
+    { name: 'al-hisse', description: 'Hisse al', options: [{ name: 'kod', description: 'Hisse kodu', type: 3, required: true }, { name: 'miktar', description: 'Adet', type: 4, required: true }] },
+    { name: 'sat-hisse', description: 'Hisse sat', options: [{ name: 'kod', description: 'Hisse kodu', type: 3, required: true }, { name: 'miktar', description: 'Adet', type: 4, required: true }] },
+    { name: 'ach', description: 'Başarımlar' },
+    { name: 'istatistik', description: 'Detaylı istatistik' },
+    { name: 'gecmis', description: 'Son 10 işlem' },
+    { name: 'kar', description: 'Kâr/zarar' },
+    { name: 'sezon', description: 'Sezonluk pass' },
+    { name: 'hava', description: 'Günün havası' },
+    { name: 'gunun-itemi', description: 'Günün itemi' },
+    { name: 'gizemli-kutu', description: 'Gizemli kutu' },
+    { name: 'kart', description: 'Profil kartı', options: [{ name: 'kisi', description: 'Kime bakılsın', type: 6, required: false }] },
+    { name: 'gonder', description: 'Sikke gönder', options: [{ name: 'kisi', description: 'Kişi', type: 6, required: true }, { name: 'miktar', description: 'Miktar', type: 4, required: true }] },
+    { name: 'siralama', description: 'Sıralama', options: [{ name: 'mod', description: 'sunucu/global', type: 3, required: false, choices: [{ name: 'sunucu', value: 'sunucu' }, { name: 'global', value: 'global' }] }, { name: 'tip', description: 'sikke/seviye', type: 3, required: false, choices: [{ name: 'sikke', value: 'sikke' }, { name: 'seviye', value: 'seviye' }] }] },
+    { name: 'boz', description: 'Eşya parçala', options: [{ name: 'kod', description: 'Eşya kodu', type: 3, required: true }] },
+    { name: 'yukselt', description: 'Eşya yükselt', options: [{ name: 'kod', description: 'Silah/Zırh kodu', type: 3, required: true }] },
+    { name: 'al', description: 'Eşya satın al', options: [{ name: 'kod', description: 'Ürün kodu', type: 3, required: true }] },
+    { name: 'kusan', description: 'Eşya veya pet kuşan', options: [{ name: 'kod', description: 'Eşya/hayvan kodu', type: 3, required: true }] },
+    { name: 'otokusan', description: 'En güçlü silah, zırh, kazma, tılsım ve peti otomatik kuşanır' },
+    { name: 'kullan', description: 'İksir veya mama kullan', options: [{ name: 'kod', description: 'İksir/mama kodu', type: 3, required: true }] },
+    { name: 'balik', description: 'Olta ile balık tut' },
+    { name: 'akvaryum', description: 'Tuttuğun balıkları göster' },
+
+];
+
+// Türkçe karakterleri komut anahtarlarına dönüştürür; Discord slash adları ASCII kalır.
+function normalizeCommand(value) {
+    let command = String(value || '').trim().toLocaleLowerCase('tr-TR');
+    command = command
+        .replace(/ç/g, 'c').replace(/ğ/g, 'g').replace(/[ıİ]/g, 'i')
+        .replace(/ö/g, 'o').replace(/ş/g, 's').replace(/ü/g, 'u').replace(/â/g, 'a');
+    // Kullanıcının kısa yazdığı bağış komutunu gerçek klan komutuna yönlendir.
+    if (command === 'bagis') command = 'klan-bagis';
+    if (command === 'basarimlar') command = 'basarim';
+    if (command === 'yardim') return 'yardim';
+    return command;
+}
+
+// Komut listesi hem gerçek slash adlarından hem de eski/kısa takma adlardan oluşur.
+const VALID_COMMANDS = new Set([
+    ...SLASH_COMMANDS.map(c => normalizeCommand(c.name)),
+    ...['petler', 'itemler', 'esyalar', 'yardım', 'yardim', 'komutlar', 'cüzdan', 'profil', 'odul', 'ödül', 'bank', 'zoo', 'env', 'bj', 'basarim', 'başarımlar', 'stats', 'ver', 'top', 'sıralama', 'gunluk-bilgi', 'günlük-bilgi', 'calis-bilgi', 'çalış-bilgi', 'bagis', 'bağış']
+        .map(normalizeCommand)
+]);
+
+// ============================================================================
+// KOMUT ÇALIŞTIRICI
+// ============================================================================
+async function handleCommand({ message, interaction, args, cmd, user }) {
+    const now = Date.now();
+    const isSlash = !!interaction;
+    const reply = async (data) => {
+        if (isSlash) {
+            if (interaction.replied || interaction.deferred) return interaction.followUp(data);
+            return interaction.reply(data);
+        }
+        return message.reply(data);
+    };
+    const channel = isSlash ? interaction.channel : message.channel;
+    const authorId = isSlash ? interaction.user.id : message.author.id;
+    const authorName = isSlash ? interaction.user.username : message.author.username;
+    const mentionTarget = () => {
+        if (isSlash) return interaction.options.getUser('kisi') || null;
+        return message.mentions.users.first() || null;
+    };
+    const guild = isSlash ? interaction.guild : message.guild;
+
+    checkDailyQuest(user);
+    checkAchievements(user, channel);
+
+    // EN İYİ KUŞAN
+    if (cmd === 'otokusan') {
+        const scoreItem = (code) => {
+            const it = ITEMS[code];
+            if (!it) return -1;
+            return (it.power || 0)
+                + ((it.luck || 0) * 15)
+                + ((it.xpBonus || 0) * 10)
+                + ((it.sellBonus || 0) * 10)
+                + ((it.multiMine || 0) * 120);
+        };
+
+        const pickBestInv = (category) => {
+            const candidates = Object.entries(user.inventory)
+                .filter(([code, qty]) => qty > 0 && ITEMS[code] && ITEMS[code].category === category);
+            if (candidates.length === 0) return null;
+            candidates.sort((a, b) => scoreItem(b[0]) - scoreItem(a[0]));
+            return candidates[0][0];
+        };
+
+        const bestWeapon = pickBestInv('weapon');
+        const bestArmor = pickBestInv('armor');
+        const bestTool = pickBestInv('tool');
+        const bestAmulet = pickBestInv('amulet');
+
+        const ownedPets = ANIMALS.filter(a => (user.zoo[a.id] || 0) > 0);
+        ownedPets.sort((a, b) => {
+            const scoreA = (a.power || 0) + ((a.xpBonus || 0) * 10) + ((a.value || 0) * 0.01);
+            const scoreB = (b.power || 0) + ((b.xpBonus || 0) * 10) + ((b.value || 0) * 0.01);
+            return scoreB - scoreA;
+        });
+        const bestPet = ownedPets[0]?.id || null;
+
+        const changes = [];
+
+        if (bestWeapon && user.equippedWeapon !== bestWeapon) {
+            user.equippedWeapon = bestWeapon;
+            changes.push(`🗡️ **Silah:** ${ITEMS[bestWeapon].name}`);
+        }
+        if (bestArmor && user.equippedArmor !== bestArmor) {
+            user.equippedArmor = bestArmor;
+            changes.push(`🛡️ **Zırh:** ${ITEMS[bestArmor].name}`);
+        }
+        if (bestTool && user.equippedTool !== bestTool) {
+            user.equippedTool = bestTool;
+            changes.push(`⛏️ **Kazma:** ${ITEMS[bestTool].name}`);
+        }
+        if (bestAmulet && user.equippedAmulet !== bestAmulet) {
+            user.equippedAmulet = bestAmulet;
+            changes.push(`💍 **Tılsım:** ${ITEMS[bestAmulet].name}`);
+        }
+        if (bestPet && user.equippedPet !== bestPet) {
+            user.equippedPet = bestPet;
+            const petObj = ANIMALS.find(a => a.id === bestPet);
+            changes.push(`🐾 **Yoldaş:** ${petObj.name}`);
+        }
+
+        const newStats = getTotalStats(user);
+        const curWeaponText = user.equippedWeapon ? ITEMS[user.equippedWeapon].name : 'Yok';
+        const curArmorText = user.equippedArmor ? ITEMS[user.equippedArmor].name : 'Yok';
+        const curToolText = user.equippedTool ? ITEMS[user.equippedTool].name : 'Yok';
+        const curAmuletText = user.equippedAmulet ? ITEMS[user.equippedAmulet].name : 'Yok';
+        const curPetObj = user.equippedPet ? ANIMALS.find(a => a.id === user.equippedPet) : null;
+        const curPetText = curPetObj ? `${curPetObj.name} (Lv.${user.petLevel})` : 'Yok';
+
+        if (changes.length === 0) {
+            const embed = new EmbedBuilder()
+                .setColor('#3498DB')
+                .setTitle('✨ Zaten En İyileri Kuşanılı!')
+                .setDescription(`Çantandaki ve koleksiyonundaki en iyi ekipmanlar ve pet zaten üzerinde.\n\n⚔️ Güç: **${newStats.power}** | 🍀 Şans: **+${newStats.luck}** | ✨ XP Bonusu: **+%${newStats.xpBonusPercent}**`)
+                .addFields(
+                    { name: '🗡️ Silah', value: curWeaponText, inline: true },
+                    { name: '🛡️ Zırh', value: curArmorText, inline: true },
+                    { name: '⛏️ Kazma', value: curToolText, inline: true },
+                    { name: '💍 Tılsım', value: curAmuletText, inline: true },
+                    { name: '🐾 Yoldaş', value: curPetText, inline: true }
+                );
+            return reply({ embeds: [embed] });
+        }
+
+        saveDB();
+
+        const embed = new EmbedBuilder()
+            .setColor('#2ECC71')
+            .setTitle('⚡ En İyi Ekipman ve Pet Kuşanıldı!')
+            .setDescription(`${changes.join('\n')}\n\n⚔️ Yeni Güç: **${newStats.power}** | 🍀 Şans: **+${newStats.luck}** | ✨ XP Bonusu: **+%${newStats.xpBonusPercent}**`)
+            .addFields(
+                { name: '🗡️ Silah', value: curWeaponText, inline: true },
+                { name: '🛡️ Zırh', value: curArmorText, inline: true },
+                { name: '⛏️ Kazma', value: curToolText, inline: true },
+                { name: '💍 Tılsım', value: curAmuletText, inline: true },
+                { name: '🐾 Yoldaş', value: curPetText, inline: true }
+            );
+        return reply({ embeds: [embed] });
+    }
+
+    // YARDIM
+    if (['yardım', 'yardim', 'komutlar'].includes(cmd)) return reply(buildHelpEmbed('genel'));
+    if (['itemler', 'esyalar'].includes(cmd)) return reply(buildItemListPage(0, authorId, null));
+
+    // CÜZDAN
+    if (cmd === 'cüzdan' || cmd === 'cuzdan') {
+        const target = mentionTarget() || (isSlash ? interaction.user : message.author);
+        const tData = getUser(target.id); const stats = getTotalStats(tData);
+        const embed = new EmbedBuilder().setColor('#F1C40F')
+            .setAuthor({ name: `${target.username} • Cüzdan`, iconURL: target.displayAvatarURL() })
+            .addFields(
+                { name: '👛 Cüzdan', value: `**${tData.sikke.toLocaleString('tr-TR')}**`, inline: true },
+                { name: '🏦 Banka', value: `**${tData.banka.toLocaleString('tr-TR')}**`, inline: true },
+                { name: '💰 Toplam', value: `**${(tData.sikke + tData.banka).toLocaleString('tr-TR')}**`, inline: true },
+                { name: '⚔️ Güç / 🍀 Şans', value: `${stats.power} / +${stats.luck}`, inline: true },
+                { name: '✨ XP / 💰 Satış Bonusu', value: `+%${stats.xpBonusPercent} / +%${stats.sellBonusPercent}`, inline: true },
+                { name: '🎖️ Unvan', value: tData.rank, inline: true }
+            );
+        return reply({ embeds: [embed] });
+    }
+
+    // PROFİL
+    if (cmd === 'sikke' || cmd === 'profil' || cmd === 'kart') {
+        const target = mentionTarget() || (isSlash ? interaction.user : message.author);
+        const tData = getUser(target.id); const stats = getTotalStats(tData);
+        const totalZoo = Object.values(tData.zoo).reduce((a, b) => a + b, 0);
+        const totalOres = Object.values(tData.minesInv).reduce((a, b) => a + b, 0);
+        const pet = tData.equippedPet ? ANIMALS.find(a => a.id === tData.equippedPet) : null;
+        const embed = new EmbedBuilder().setColor('#F1C40F')
+            .setAuthor({ name: `${target.username} • İmparatorluk Kartı`, iconURL: target.displayAvatarURL() })
+            .setThumbnail(target.displayAvatarURL())
+            .addFields(
+                { name: '🪙 Cüzdan', value: `**${tData.sikke.toLocaleString('tr-TR')}**`, inline: true },
+                { name: '🏦 Banka', value: `**${tData.banka.toLocaleString('tr-TR')}**`, inline: true },
+                { name: '🎖️ Unvan', value: `**${tData.rank}**`, inline: true },
+                { name: '⭰ Seviye', value: `Sv.**${tData.level}** (${tData.xp}/${tData.level * 150})`, inline: true },
+                { name: '⚔️ Güç', value: `**${stats.power}**`, inline: true },
+                { name: '🍀 Şans / ✨ XP', value: `+${stats.luck} / +%${stats.xpBonusPercent}`, inline: true },
+                { name: '🗡️ Silah', value: tData.equippedWeapon ? ITEMS[tData.equippedWeapon].name : 'Yok', inline: true },
+                { name: '🛡️ Zırh', value: tData.equippedArmor ? ITEMS[tData.equippedArmor].name : 'Yok', inline: true },
+                { name: '⛏️ Kazma', value: tData.equippedTool ? ITEMS[tData.equippedTool].name : 'Yok', inline: true },
+                { name: '💍 Tılsım', value: tData.equippedAmulet ? ITEMS[tData.equippedAmulet].name : 'Yok', inline: true },
+                { name: '🐾 Yoldaş', value: pet ? `${pet.name} (Lv.${tData.petLevel})` : 'Yok', inline: true },
+                { name: '💞 Eş / 🏰 Klan', value: `${tData.spouse ? `<@${tData.spouse}>` : 'Yok'} / ${tData.clan || 'Yok'}`, inline: true },
+                { name: '📦 Koleksiyon', value: `${totalZoo}🐾 / ${totalOres}⛏️`, inline: true },
+                { name: '🏆 Savaş', value: `${tData.wins}G / ${tData.losses}M`, inline: true },
+                { name: '🔥 Seri', value: `${tData.streak} gün`, inline: true }
+            );
+        return reply({ embeds: [embed] });
+    }
+
+    // GÜNLÜK
+    if (cmd === 'gunluk') {
+        const cooldown = 24 * 60 * 60 * 1000, diff = now - user.lastDaily;
+        if (diff < cooldown) return reply(`⏳ **${formatDuration(cooldown - diff)}** sonra tekrar gel.`);
+        user.streak = diff > cooldown * 2 ? 1 : user.streak + 1;
+        const reward = 600 + (user.streak * 150);
+        user.sikke += reward; user.totalEarned += reward; user.lastDaily = now;
+        const xpRes = addXP(user, 60); addHistory(user, `Günlük: +${reward}`); saveDB();
+        const embed = new EmbedBuilder().setColor('#2ECC71').setTitle('🎁 Günlük Ödül')
+            .setDescription(`🔥 **${user.streak} Günlük Seri**\n🪙 **+${reward.toLocaleString('tr-TR')} Sikke**\n✨ **+${xpRes.totalXp} XP**`);
+        if (xpRes.lvlUp) embed.setFooter({ text: `🎉 Seviye atladın! Sv.${user.level}` });
+        return reply({ embeds: [embed] });
+    }
+
+    if (cmd === 'gunluk-bilgi' || cmd === 'daily-bilgi') {
+        const cooldown = 24 * 60 * 60 * 1000, diff = now - user.lastDaily;
+        if (diff >= cooldown) return reply('✅ Günlük **hazır**! `gunluk` yaz.');
+        return reply(`⏳ **${formatDuration(cooldown - diff)}** kaldı. (🔥 ${user.streak})`);
+    }
+
+    // ÇALIŞ
+    if (cmd === 'calis') {
+        const cooldown = 10 * 60 * 1000;
+        if (now - user.lastWork < cooldown) return reply(`🔨 **${Math.ceil((cooldown - (now - user.lastWork)) / 60000)} dk** bekle.`);
+        const earn = Math.floor(Math.random() * 250) + 150;
+        user.sikke += earn; user.totalEarned += earn; user.lastWork = now;
+        const xpRes = addXP(user, 25); addHistory(user, `Çalış: +${earn}`); saveDB();
+        const embed = new EmbedBuilder().setColor('#2ECC71').setTitle('⚒️ Çalışma')
+            .setDescription(`🪙 **+${earn} Sikke** kazandın!\n✨ **+${xpRes.totalXp} XP**`);
+        if (xpRes.lvlUp) embed.setFooter({ text: `🎉 Seviye atladın! Sv.${user.level}` });
+        return reply({ embeds: [embed] });
+    }
+
+    if (cmd === 'calis-bilgi' || cmd === 'work-bilgi') {
+        const cooldown = 10 * 60 * 1000, diff = now - user.lastWork;
+        if (diff >= cooldown) return reply('✅ Şu an çalışabilirsin!');
+        return reply(`🔨 **${formatDuration(cooldown - diff)}** kaldı.`);
+    }
+
+    // GÖREV
+    if (cmd === 'gorev' || cmd === 'odul') {
+        const huntDone = Math.min(user.dailyQuest.huntsDone, 5), mineDone = Math.min(user.dailyQuest.minesDone, 5);
+        const isCompleted = huntDone >= 5 && mineDone >= 5;
+        if (isCompleted && !user.dailyQuest.claimed) {
+            user.dailyQuest.claimed = true; user.sikke += 2500; user.totalEarned += 2500;
+            user.inventory.bronz_kasa = (user.inventory.bronz_kasa || 0) + 1;
+            const xpRes = addXP(user, 100); addHistory(user, 'Görev ödülü: +2500'); saveDB();
+            const embed = new EmbedBuilder().setColor('#2ECC71').setTitle('🎉 Görev Tamamlandı!')
+                .setDescription(`🪙 **+2.500 Sikke**\n📦 **1x Bronz Kasa**\n✨ **+${xpRes.totalXp} XP**`);
+            return reply({ embeds: [embed] });
+        }
+        const embed = new EmbedBuilder().setColor('#3498DB').setTitle('📜 Günlük Görevler')
+            .setDescription(`🏹 Av: **${huntDone}/5**\n⛏️ Maden: **${mineDone}/5**\n\n**Ödül:** 2.500 Sikke + 1 Kasa\n**Durum:** ${user.dailyQuest.claimed ? '✅ Alındı' : '⏳ Devam'}`);
+        return reply({ embeds: [embed] });
+    }
+
+    // BANKA
+    if (cmd === 'yatir') {
+        const raw = isSlash ? interaction.options.getString('miktar') : args[1];
+        const amount = raw === 'hepsi' ? user.sikke : parseInt(raw);
+        if (!amount || amount <= 0 || amount > user.sikke) return reply('❌ Geçersiz miktar!');
+        user.sikke -= amount; user.banka += amount; saveDB();
+        const embed = new EmbedBuilder().setColor('#3498DB').setTitle('🏦 Yatırma')
+            .setDescription(`**${amount.toLocaleString('tr-TR')} Sikke** yatırıldı.\nBanka: **${user.banka.toLocaleString('tr-TR')}**`);
+        return reply({ embeds: [embed] });
+    }
+
+    if (cmd === 'cek') {
+        const raw = isSlash ? interaction.options.getString('miktar') : args[1];
+        const amount = raw === 'hepsi' ? user.banka : parseInt(raw);
+        if (!amount || amount <= 0 || amount > user.banka) return reply('❌ Bankanda bu kadar yok!');
+        user.banka -= amount; user.sikke += amount; saveDB();
+        const embed = new EmbedBuilder().setColor('#3498DB').setTitle('🏦 Çekme')
+            .setDescription(`**${amount.toLocaleString('tr-TR')} Sikke** çekildi.\nCüzdan: **${user.sikke.toLocaleString('tr-TR')}**`);
+        return reply({ embeds: [embed] });
+    }
+
+    if (cmd === 'banka' || cmd === 'bank') {
+        const embed = new EmbedBuilder().setColor('#3498DB').setTitle('🏦 Banka')
+            .addFields(
+                { name: '👛 Cüzdan', value: `**${user.sikke.toLocaleString('tr-TR')}**`, inline: true },
+                { name: '🏦 Banka', value: `**${user.banka.toLocaleString('tr-TR')}**`, inline: true },
+                { name: '💰 Toplam', value: `**${(user.sikke + user.banka).toLocaleString('tr-TR')}**`, inline: true }
+            );
+        return reply({ embeds: [embed] });
+    }
+
+    // AV
+    if (cmd === 'av') {
+        const baseCd = 12 * 1000;
+        const cooldown = user.speedBoostUntil > now ? baseCd / 2 : baseCd;
+        if (now - user.lastHunt < cooldown) return reply(`🏹 **${Math.ceil((cooldown - (now - user.lastHunt)) / 1000)} sn** bekle.`);
+        const stats = getTotalStats(user); const animal = pickWeighted(ANIMALS, stats.luck);
+        user.zoo[animal.id] = (user.zoo[animal.id] || 0) + 1;
+        // Evrensel pet yakalanınca Evren İmparatoru rolünü ver.
+        if (animal.rarity === '🌌 Evrensel') {
+        await giveUniversalRole(guild, authorId);
+    }
+        user.lastHunt = now; user.hunts += 1; user.dailyQuest.huntsDone += 1;
+        const xpRes = addXP(user, 20); saveDB();
+        
+        const embed = new EmbedBuilder().setColor('#2ECC71').setTitle('🏹 Av')
+            .setDescription(`**[${animal.rarity}] ${animal.name}** yakaladın!\n🪙 Değer: **${animal.value.toLocaleString('tr-TR')}** | ⚔️ Güç: **+${animal.power}** | ✨ Pet XP Bonusu: **+%${animal.xpBonus}**\n📈 Kazanılan XP: **+${xpRes.totalXp} XP** ${stats.xpBonusPercent > 0 ? `*(Aktif Bonus: +%${stats.xpBonusPercent})*` : ''}`);
+            
+        let footerMsgs = [];
+        if (xpRes.lvlUp) footerMsgs.push(`🎉 Seviye atladın! Sv.${user.level}`);
+        if (xpRes.petLvlUp) footerMsgs.push(`🐾 Yoldaşın seviye atladı! Pet Lv.${user.petLevel}`);
+        if (footerMsgs.length > 0) embed.setFooter({ text: footerMsgs.join(' • ') });
+        
+        return reply({ embeds: [embed] });
+    }
+
+    // MADEN (Kazma seviyesine göre çoklu maden çıkarma!)
+    if (cmd === 'maden') {
+        const baseCd = 15 * 1000;
+        const cooldown = user.speedBoostUntil > now ? baseCd / 2 : baseCd;
+        if (now - user.lastMine < cooldown) return reply(`⛏️ **${Math.ceil((cooldown - (now - user.lastMine)) / 1000)} sn** bekle.`);
+        const stats = getTotalStats(user); 
+        
+        let dropCount = 1;
+        if (stats.multiMine === 2) dropCount = Math.random() < 0.6 ? 2 : 1;
+        if (stats.multiMine >= 3) dropCount = Math.random() < 0.5 ? 3 : 2;
+
+        const foundOres = [];
+        for (let i = 0; i < dropCount; i++) {
+            const ore = pickWeighted(ORES, stats.luck);
+            user.minesInv[ore.id] = (user.minesInv[ore.id] || 0) + 1;
+            foundOres.push(ore);
+        }
+
+        user.lastMine = now; user.mines += 1; user.dailyQuest.minesDone += 1;
+        const xpRes = addXP(user, 22 * dropCount); saveDB();
+        
+        const oreText = foundOres.map(o => `• **[${o.rarity}] ${o.name}** (*${o.value.toLocaleString('tr-TR')}🪙*)`).join('\n');
+        const embed = new EmbedBuilder().setColor('#95A5A6').setTitle('⛏️ Maden Kazısı')
+            .setDescription(`${oreText}\n\n📈 Kazanılan XP: **+${xpRes.totalXp} XP** ${stats.xpBonusPercent > 0 ? `*(Aktif Bonus: +%${stats.xpBonusPercent})*` : ''}`);
+            
+        let footerMsgs = [];
+        if (xpRes.lvlUp) footerMsgs.push(`🎉 Seviye atladın! Sv.${user.level}`);
+        if (xpRes.petLvlUp) footerMsgs.push(`🐾 Yoldaşın seviye atladı! Pet Lv.${user.petLevel}`);
+        if (footerMsgs.length > 0) embed.setFooter({ text: footerMsgs.join(' • ') });
+        
+        return reply({ embeds: [embed] });
+    }
+
+    // BALIK TUTMA
+    if (cmd === 'balik') {
+        const baseCd = 15 * 1000;
+        const cooldown = user.speedBoostUntil > now ? baseCd / 2 : baseCd;
+        if (now - user.lastFish < cooldown) return reply(`🎣 **${Math.ceil((cooldown - (now - user.lastFish)) / 1000)} sn** bekle.`);
+        const stats = getTotalStats(user);
+        const fish = pickWeighted(FISHES, stats.luck);
+        user.fishInv[fish.id] = (user.fishInv[fish.id] || 0) + 1;
+        user.lastFish = now;
+        const xpRes = addXP(user, 20);
+        saveDB();
+
+        const embed = new EmbedBuilder().setColor('#3498DB').setTitle('🎣 Balık Avı')
+            .setDescription(`Oltana **[${fish.rarity}] ${fish.name}** takıldı!\n🪙 Değer: **${fish.value.toLocaleString('tr-TR')}** | ✨ **+${xpRes.totalXp} XP**`);
+        return reply({ embeds: [embed] });
+    }
+
+    // AKVARYUM
+    if (cmd === 'akvaryum') {
+        const owned = FISHES.filter(f => (user.fishInv[f.id] || 0) > 0);
+        const lines = owned.length > 0
+            ? owned.map(f => `[${f.rarity}] ${f.name} — **${user.fishInv[f.id]}x** *(${f.value.toLocaleString('tr-TR')}🪙)*`).join('\n')
+            : 'Akvaryumun boş. `!balık` yazarak balık tutmaya başla!';
+        const totalVal = FISHES.reduce((s, f) => s + (user.fishInv[f.id] || 0) * f.value, 0);
+        return reply({ embeds: [new EmbedBuilder().setColor('#3498DB').setTitle(`🐠 ${authorName} • Akvaryum`).setDescription(lines).setFooter({ text: `Toplam Değer: ${totalVal.toLocaleString('tr-TR')} Sikke (Satmak için: !sat hepsi)` })] });
+    }
+
+    // KOLEKSİYON
+    if (cmd === 'koleksiyon' || cmd === 'zoo') {
+        const ownedAnimals = ANIMALS.filter(a => (user.zoo[a.id] || 0) > 0);
+        const lines = ownedAnimals.length > 0 
+            ? ownedAnimals.map(a => `${a.name} — **${user.zoo[a.id]}x** *(${a.value.toLocaleString('tr-TR')}🪙 | +%${a.xpBonus} XP)* \`kod: ${a.id}\``).join('\n')
+            : 'Henüz hiç hayvan yakalamadın. `av` komutu ile avlanmaya başla!';
+        const totalVal = ANIMALS.reduce((s, a) => s + (user.zoo[a.id] || 0) * a.value, 0);
+        const embed = new EmbedBuilder().setColor('#2ECC71').setTitle(`🐾 ${authorName} • Koleksiyon (${ownedAnimals.length}/50 Tür)`)
+            .setDescription(lines.slice(0, 3900) + `\n\n💡 **Kuşanmak için:** \`!kusan <kod>\``)
+            .setFooter({ text: `Toplam Değer: ${totalVal.toLocaleString('tr-TR')} Sikke (Satmak için: sat hepsi)` });
+        return reply({ embeds: [embed] });
+    }
+
+    // DEPO
+    if (cmd === 'depo') {
+        const ownedOres = ORES.filter(o => (user.minesInv[o.id] || 0) > 0);
+        const lines = ownedOres.length > 0
+            ? ownedOres.map(o => `[${o.rarity}] ${o.name} — **${user.minesInv[o.id]}x** *(${o.value.toLocaleString('tr-TR')}🪙)* \`kod: ${o.id}\``).join('\n')
+            : 'Depon şu an boş. `maden` komutu ile maden kazmaya başla!';
+        const totalVal = ORES.reduce((s, o) => s + (user.minesInv[o.id] || 0) * o.value, 0);
+        const embed = new EmbedBuilder().setColor('#95A5A6').setTitle(`⛏️ ${authorName} • Maden Deposu (${ownedOres.length}/50 Çeşit)`)
+            .setDescription(lines.slice(0, 3900))
+            .setFooter({ text: `Toplam Değer: ${totalVal.toLocaleString('tr-TR')} Sikke (Satmak için: sat hepsi)` });
+        return reply({ embeds: [embed] });
+    }
+
+    if (cmd === 'sat') {
+        const target = (isSlash ? interaction.options.getString('hedef') : args[1])?.toLowerCase();
+        if (!target) return reply('❌ `sat hepsi` veya `sat elmas`');
+        const stats = getTotalStats(user);
+        const bonusMult = 1 + (stats.sellBonusPercent / 100);
+
+        if (target === 'hepsi' || target === 'all') {
+            let baseEarned = 0, count = 0;
+            for (const a of ANIMALS) if (user.zoo[a.id] > 0) { baseEarned += user.zoo[a.id] * a.value; count += user.zoo[a.id]; user.zoo[a.id] = 0; }
+            for (const o of ORES) if (user.minesInv[o.id] > 0) { baseEarned += user.minesInv[o.id] * o.value; count += user.minesInv[o.id]; user.minesInv[o.id] = 0; }
+            for (const f of FISHES) if (user.fishInv[f.id] > 0) { baseEarned += user.fishInv[f.id] * f.value; count += user.fishInv[f.id]; user.fishInv[f.id] = 0; }
+            if (count === 0) return reply('📭 Satılacak yok!');
+            const earned = Math.floor(baseEarned * bonusMult);
+            user.sikke += earned; user.totalEarned += earned; addHistory(user, `Satış: +${earned}`); saveDB();
+            const embed = new EmbedBuilder().setColor('#2ECC71').setTitle('💰 Satış')
+                .setDescription(`**${count}** adet ganimet → **+${earned.toLocaleString('tr-TR')} Sikke** ${stats.sellBonusPercent > 0 ? `*(Tılsım Bonusu: +%${stats.sellBonusPercent})*` : ''}`);
+            return reply({ embeds: [embed] });
+        }
+        const animal = ANIMALS.find(a => a.id === target);
+        if (animal && user.zoo[animal.id] > 0) {
+            const earned = Math.floor(animal.value * bonusMult);
+            user.zoo[animal.id] -= 1;
+            if (user.zoo[animal.id] <= 0) delete user.zoo[animal.id];
+            user.sikke += earned; user.totalEarned += earned;
+            addHistory(user, `Satış: +${earned}`); saveDB();
+            return reply({ embeds: [new EmbedBuilder().setColor('#2ECC71').setTitle('💰 Satış')
+                .setDescription(`**${animal.name}** satıldı → **+${earned.toLocaleString('tr-TR')} Sikke**`)] });
+        }
+        const ore = ORES.find(o => o.id === target);
+        if (ore && user.minesInv[ore.id] > 0) {
+            const earned = Math.floor(ore.value * bonusMult);
+            user.minesInv[ore.id] -= 1;
+            if (user.minesInv[ore.id] <= 0) delete user.minesInv[ore.id];
+            user.sikke += earned; user.totalEarned += earned;
+            addHistory(user, `Satış: +${earned}`); saveDB();
+            return reply({ embeds: [new EmbedBuilder().setColor('#2ECC71').setTitle('💰 Satış')
+                .setDescription(`**${ore.name}** satıldı → **+${earned.toLocaleString('tr-TR')} Sikke**`)] });
+        }
+        const fish = FISHES.find(f => f.id === target);
+        if (fish && user.fishInv && user.fishInv[fish.id] > 0) {
+            const earned = Math.floor(fish.value * bonusMult);
+            user.fishInv[fish.id] -= 1;
+            if (user.fishInv[fish.id] <= 0) delete user.fishInv[fish.id];
+            user.sikke += earned; user.totalEarned += earned;
+            addHistory(user, `Satış: +${earned}`); saveDB();
+            return reply({ embeds: [new EmbedBuilder().setColor('#2ECC71').setTitle('💰 Satış')
+                .setDescription(`**${fish.name}** satıldı → **+${earned.toLocaleString('tr-TR')} Sikke**`)] });
+        }
+        return reply('❌ Envanterinde bu kodda bir ganimet yok!');
+    }
+
+    // ENVANTER
+    if (cmd === 'envanter' || cmd === 'env') {
+        const inv = Object.entries(user.inventory).filter(([k, v]) => v > 0 && ITEMS[k]);
+        const lines = inv.length > 0
+            ? inv.map(([k, v]) => `${ITEMS[k].name} — **${v}x** \`kod: ${k}\``).join('\n')
+            : 'Çantan boş. `market` yazarak alışveriş yap!';
+        const embed = new EmbedBuilder().setColor('#9B59B6').setTitle(`🎒 ${authorName} • Envanter`)
+            .setDescription(lines.slice(0, 3900))
+            .addFields(
+                { name: '🗡️ Silah', value: user.equippedWeapon ? ITEMS[user.equippedWeapon].name : 'Yok', inline: true },
+                { name: '🛡️ Zırh', value: user.equippedArmor ? ITEMS[user.equippedArmor].name : 'Yok', inline: true },
+                { name: '⛏️ Kazma', value: user.equippedTool ? ITEMS[user.equippedTool].name : 'Yok', inline: true },
+                { name: '💍 Tılsım', value: user.equippedAmulet ? ITEMS[user.equippedAmulet].name : 'Yok', inline: true },
+                { name: '🎣 Olta', value: user.equippedRod ? ITEMS[user.equippedRod].name : 'Yok', inline: true }
+            );
+        return reply({ embeds: [embed] });
+    }
+
+    // MARKET
+    if (cmd === 'market') {
+        const katRaw = isSlash ? interaction.options.getString('kategori') : args[1];
+        const kat = katRaw ? normalizeCommand(katRaw) : null;
+        const katMap = { silah: 'weapon', zirh: 'armor', alet: 'tool', iksir: 'consumable', tilsim: 'amulet', tilism: 'amulet', kasa: 'crate', olta: 'rod' };
+        const filterCat = katMap[kat] || null;
+        const items = Object.entries(ITEMS).filter(([k, v]) => !filterCat || v.category === filterCat);
+        const lines = items.map(([k, v]) => `\`${k}\` — **${v.name}** — **${v.price.toLocaleString('tr-TR')}🪙** *${v.desc}*`).join('\n');
+        const embed = new EmbedBuilder().setColor('#E67E22').setTitle(`🛒 Market${filterCat ? ` • ${kat}` : ''}`)
+            .setDescription(lines.slice(0, 3900))
+            .setFooter({ text: 'Satın almak için: al <kod>' });
+        return reply({ embeds: [embed] });
+    }
+
+    // AL
+    if (cmd === 'al') {
+        const code = (isSlash ? interaction.options.getString('kod') : args[1])?.toLowerCase();
+        const item = ITEMS[code];
+        if (!item) return reply('❌ Geçersiz ürün kodu!');
+        if (user.sikke < item.price) return reply('❌ Yetersiz sikke!');
+        user.sikke -= item.price; user.totalSpent += item.price;
+        user.inventory[code] = (user.inventory[code] || 0) + 1;
+        addHistory(user, `Alışveriş: -${item.price}`); saveDB();
+        return reply({ embeds: [new EmbedBuilder().setColor('#2ECC71').setTitle('🛒 Satın Alındı')
+            .setDescription(`**${item.name}** alındı! (-${item.price.toLocaleString('tr-TR')}🪙)`)
+            .setFooter({ text: `Kalan: ${user.sikke.toLocaleString('tr-TR')}🪙` })] });
+    }
+
+    // KUŞAN
+    if (cmd === 'kusan') {
+        const code = (isSlash ? interaction.options.getString('kod') : args[1])?.toLowerCase();
+        const pet = ANIMALS.find(a => a.id === code);
+        if (pet && (user.zoo[pet.id] || 0) > 0) {
+            user.equippedPet = pet.id; user.petXp = 0; user.petLevel = 1; user.petHappy = 100; saveDB();
+            return reply(`🐾 **${pet.name}** yoldaş olarak kuşanıldı! (Lv.1)`);
+        }
+        const item = ITEMS[code];
+        if (!item || (user.inventory[code] || 0) <= 0) return reply('❌ Bu eşyaya sahip değilsin!');
+        if (item.category === 'weapon') user.equippedWeapon = code;
+        else if (item.category === 'armor') user.equippedArmor = code;
+        else if (item.category === 'tool') user.equippedTool = code;
+        else if (item.category === 'amulet') user.equippedAmulet = code;
+        else if (item.category === 'rod') user.equippedRod = code;
+        else return reply('❌ Bu eşya kuşanılamaz!');
+        saveDB();
+        return reply(`✅ **${item.name}** kuşanıldı!`);
+    }
+
+    // KULLAN
+    if (cmd === 'kullan') {
+        const code = (isSlash ? interaction.options.getString('kod') : args[1])?.toLowerCase();
+        if ((user.inventory[code] || 0) <= 0) return reply('❌ Bu eşyaya sahip değilsin!');
+        if (code === 'sans_iksiri') { user.luckBoostUntil = now + 15 * 60000; }
+        else if (code === 'guc_iksiri') { user.powerBoostUntil = now + 15 * 60000; }
+        else if (code === 'bilgelik_iksiri') { user.xpBoostUntil = now + 15 * 60000; }
+        else if (code === 'hiz_iksiri') { user.speedBoostUntil = now + 15 * 60000; }
+        else if (code === 'altin_mama') {
+            if (!user.equippedPet) return reply('❌ Önce bir pet kuşan!');
+            user.petLevel += 1; user.petHappy = 100;
+        } else return reply('❌ Bu eşya kullanılamaz!');
+        user.inventory[code] -= 1;
+        if (user.inventory[code] <= 0) delete user.inventory[code];
+        saveDB();
+        return reply(`✅ **${ITEMS[code].name}** kullanıldı!`);
+    }
+
+    // KASA AÇ
+    if (cmd === 'kasa-ac') {
+        const code = (isSlash ? interaction.options.getString('kod') : args[1])?.toLowerCase();
+        if ((user.inventory[code] || 0) <= 0) return reply('❌ Bu kasaya sahip değilsin!');
+        user.inventory[code] -= 1;
+        if (user.inventory[code] <= 0) delete user.inventory[code];
+        let min = 600, max = 2400;
+        if (code === 'altin_kasa') { min = 3000; max = 9000; }
+        if (code === 'kozmik_kasa') { min = 15000; max = 50000; }
+        const reward = Math.floor(Math.random() * (max - min + 1)) + min;
+        user.sikke += reward; user.totalEarned += reward;
+        addHistory(user, `Kasa: +${reward}`); saveDB();
+        return reply({ embeds: [new EmbedBuilder().setColor('#F1C40F').setTitle('📦 Kasa Açıldı')
+            .setDescription(`🪙 **+${reward.toLocaleString('tr-TR')} Sikke** kazandın!`)] });
+    }
+
+    // UNVAN AL
+    if (cmd === 'unvan-al') {
+        const code = (isSlash ? interaction.options.getString('kod') : args[1])?.toLowerCase();
+        const rank = RANKS[code];
+        if (!rank) return reply('❌ Geçersiz unvan!');
+        if (user.sikke < rank.price) return reply('❌ Yetersiz sikke!');
+        user.sikke -= rank.price; user.totalSpent += rank.price;
+        user.rank = rank.name; saveDB();
+        return reply(`🎖️ Yeni unvanın: **${rank.name}**!`);
+    }
+
+    // TARİFLER
+    if (cmd === 'tarifler') {
+        const lines = Object.entries(CRAFT_RECIPES).map(([k, v]) => {
+            const need = Object.entries(v).filter(([kk]) => kk !== 'cost').map(([kk, vv]) => `${vv}x ${kk}`).join(', ');
+            return `\`${k}\` — ${need} + ${v.cost.toLocaleString('tr-TR')}🪙`;
+        }).join('\n');
+        return reply({ embeds: [new EmbedBuilder().setColor('#E67E22').setTitle('🧱 Craft Tarifleri').setDescription(lines.slice(0, 3900))] });
+    }
+
+    // CRAFT
+    if (cmd === 'craft') {
+        const code = (isSlash ? interaction.options.getString('item') : args[1])?.toLowerCase();
+        const recipe = CRAFT_RECIPES[code];
+        if (!recipe) return reply('❌ Geçersiz tarif!');
+        if (user.sikke < recipe.cost) return reply('❌ Yetersiz sikke!');
+        const eksik = [];
+        for (const [mat, need] of Object.entries(recipe)) {
+            if (mat === 'cost') continue;
+            const have = (user.inventory[mat] || 0) + (user.minesInv[mat] || 0);
+            if (have < need) eksik.push(`${mat}: ${need - have} eksik`);
+        }
+        if (eksik.length > 0) return reply(`❌ Eksik malzeme:\n${eksik.join('\n')}`);
+        user.sikke -= recipe.cost;
+        for (const [mat, need] of Object.entries(recipe)) {
+            if (mat === 'cost') continue;
+            let kalan = need;
+            const fromInv = Math.min(user.inventory[mat] || 0, kalan);
+            if (fromInv > 0) { user.inventory[mat] -= fromInv; kalan -= fromInv; if (user.inventory[mat] <= 0) delete user.inventory[mat]; }
+            if (kalan > 0) { user.minesInv[mat] -= kalan; if (user.minesInv[mat] <= 0) delete user.minesInv[mat]; }
+        }
+        user.inventory[code] = (user.inventory[code] || 0) + 1;
+        saveDB();
+        return reply(`✅ **${ITEMS[code]?.name || code}** üretildi!`);
+    }
+
+    // SAVAŞ
+    if (cmd === 'savas') {
+        const stats = getTotalStats(user);
+        const boss = BOSSES[Math.floor(Math.random() * BOSSES.length)];
+        const win = stats.power + Math.random() * 50 >= boss.power + Math.random() * 50;
+        if (win) {
+            user.sikke += boss.reward; user.totalEarned += boss.reward; user.wins += 1;
+            const xpRes = addXP(user, boss.xp); saveDB();
+            return reply({ embeds: [new EmbedBuilder().setColor('#2ECC71').setTitle(`⚔️ ${boss.name} Yenildi!`)
+                .setDescription(`🪙 **+${boss.reward.toLocaleString('tr-TR')} Sikke**\n✨ **+${xpRes.totalXp} XP**`)] });
+        } else {
+            user.losses += 1; saveDB();
+            return reply({ embeds: [new EmbedBuilder().setColor('#E74C3C').setTitle(`💀 ${boss.name} Seni Yendi!`)
+                .setDescription(`Gücün: ${stats.power} | Boss: ${boss.power}`)] });
+        }
+    }
+
+    // EĞİT
+    if (cmd === 'egit') {
+        user.basePower += 5; saveDB();
+        return reply('💪 **+5 Güç** kazandın!');
+    }
+
+    // DÜELLO
+    if (cmd === 'duello') {
+        const target = isSlash ? interaction.options.getUser('kisi') : message.mentions.users.first();
+        const amount = isSlash ? interaction.options.getInteger('miktar') : parseInt(args[2]);
+        if (!target || target.bot) return reply('❌ Geçerli birini etiketle!');
+        if (!amount || amount <= 0 || amount > user.sikke) return reply('❌ Geçersiz bahis!');
+        const tData = getUser(target.id);
+        if (tData.sikke < amount) return reply('❌ Rakibin yeterli sikkesi yok!');
+        const s1 = getTotalStats(user), s2 = getTotalStats(tData);
+        const win = s1.power + Math.random() * 50 >= s2.power + Math.random() * 50;
+        if (win) { user.sikke += amount; tData.sikke -= amount; user.wins++; tData.losses++; }
+        else { user.sikke -= amount; tData.sikke += amount; user.losses++; tData.wins++; }
+        saveDB();
+        return reply(win ? `🏆 **${target.username}**'i yendin! +${amount}🪙` : `💀 **${target.username}** seni yendi! -${amount}🪙`);
+    }
+
+    // SOYGUN
+    if (cmd === 'soygun') {
+        const cd = 60 * 1000;
+        if (now - user.lastRob < cd) return reply(`⏳ **${Math.ceil((cd - (now - user.lastRob)) / 1000)} sn** bekle.`);
+        const target = isSlash ? interaction.options.getUser('kisi') : message.mentions.users.first();
+        if (!target || target.bot) return reply('❌ Geçerli birini etiketle!');
+        const tData = getUser(target.id);
+        user.lastRob = now;
+        if (Math.random() < 0.4) {
+            const loot = Math.floor(tData.sikke * 0.1);
+            tData.sikke -= loot; user.sikke += loot; saveDB();
+            return reply(`🦹 **${loot}🪙** çaldın!`);
+        }
+        saveDB();
+        return reply('🚨 Soygun başarısız!');
+    }
+
+    // ŞANS OYUNLARI (GELİŞMİŞ MENÜ)
+    if (['yt', 'zar', 'slot', 'kumar', 'sans-oyunlari', 'oyun'].includes(cmd)) {
+        // Eğer oyun adı yazılmışsa ve miktar da yazılmışsa direkt oynat
+        if (['yt', 'zar', 'slot', 'kumar'].includes(cmd) && args[1]) {
+            const amount = parseInt(args[1]);
+            if (!amount || amount <= 0 || amount > user.sikke) return reply('❌ Geçersiz bahis!');
+            return playCasinoGame(user, cmd, amount, reply, saveDB);
+        }
+        
+        // Miktar yoksa butonlu menüyü göster
+        const embed = new EmbedBuilder()
+            .setColor('#9B59B6')
+            .setTitle('🎲 Şans Oyunları Menüsü')
+            .setDescription('Aşağıdaki butonlardan bir oyun seç ve **bahis miktarını** yaz (örn: `yt 500`).\n\n'
+                + '🪙 **Yazı Tura:** %50 kazanma şansı (2x)\n'
+                + '🎲 **Zar:** 4, 5 veya 6 atarsan kazanırsın (2x)\n'
+                + '🎰 **Slot:** %20 şansla büyük ödül (5x)\n'
+                + '🎲 **Kumar:** %45 kazanma şansı (2x)')
+            .setFooter({ text: 'Butonlara tıklayarak da oynayabilirsin!' });
+
+        const row = new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId('casino_yt').setLabel('Yazı Tura').setStyle(ButtonStyle.Primary).setEmoji('🪙'),
+            new ButtonBuilder().setCustomId('casino_zar').setLabel('Zar').setStyle(ButtonStyle.Success).setEmoji('🎲'),
+            new ButtonBuilder().setCustomId('casino_slot').setLabel('Slot').setStyle(ButtonStyle.Danger).setEmoji('🎰'),
+            new ButtonBuilder().setCustomId('casino_kumar').setLabel('Kumar').setStyle(ButtonStyle.Secondary).setEmoji('🎲')
+        );
+
+        return reply({ embeds: [embed], components: [row] });
+    }
+
+    // ÇARK
+    if (cmd === 'cark') {
+        const cd = 24 * 60 * 60 * 1000;
+        if (now - user.lastCark < cd) return reply(`⏳ **${formatDuration(cd - (now - user.lastCark))}** bekle.`);
+        user.lastCark = now;
+        const reward = Math.floor(Math.random() * 2000) + 500;
+        user.sikke += reward; user.totalEarned += reward; saveDB();
+        return reply(`🎡 Çark: **+${reward}🪙**`);
+    }
+
+    // EVLEN
+    if (cmd === 'evlen') {
+        const target = isSlash ? interaction.options.getUser('kisi') : message.mentions.users.first();
+        if (!target || target.bot || target.id === authorId) return reply('❌ Geçerli birini etiketle!');
+        if (user.spouse) return reply('❌ Zaten evlisin!');
+        const tData = getUser(target.id);
+        if (tData.spouse) return reply('❌ O kişi zaten evli!');
+        user.spouse = target.id; tData.spouse = authorId; saveDB();
+        return reply(`💞 **${target.username}** ile evlendin!`);
+    }
+
+    if (cmd === 'bosan') {
+        if (!user.spouse) return reply('❌ Evli değilsin!');
+        const tData = getUser(user.spouse); tData.spouse = null; user.spouse = null; saveDB();
+        return reply('💔 Boşandın.');
+    }
+
+    if (cmd === 'es') {
+        if (!user.spouse) return reply('❌ Evli değilsin!');
+        return reply(`💞 Eşin: <@${user.spouse}>`);
+    }
+
+    // TÜM PETLER
+    if (cmd === 'petler') {
+        return reply(buildPetListPage(0, authorId));
+    }
+
+    // PET
+    if (cmd === 'pet' || cmd === 'pet-seviye') {
+        if (!user.equippedPet) return reply('❌ Petin yok!');
+        const pet = ANIMALS.find(a => a.id === user.equippedPet);
+        return reply({ embeds: [new EmbedBuilder().setColor('#3498DB').setTitle(`🐾 ${pet.name}`)
+            .setDescription(`Seviye: **${user.petLevel}**\nXP: **${user.petXp}/${user.petLevel * 100}**\nMutluluk: **${user.petHappy}/100**`)] });
+    }
+
+    if (cmd === 'pet-besle') {
+        if (!user.equippedPet) return reply('❌ Petin yok!');
+        if (user.sikke < 500) return reply('❌ 500🪙 gerekli!');
+        user.sikke -= 500; user.petHappy = Math.min(100, user.petHappy + 20); saveDB();
+        return reply('🍖 Petin beslendi! (+20 mutluluk)');
+    }
+
+    // ARKADAŞ
+    if (cmd === 'arkadas') {
+        const target = isSlash ? interaction.options.getUser('kisi') : message.mentions.users.first();
+        if (!target || target.bot || target.id === authorId) return reply('❌ Geçerli birini etiketle!');
+        if (user.friends.includes(target.id)) return reply('❌ Zaten arkadaşsın!');
+        user.friends.push(target.id); saveDB();
+        return reply(`🤝 **${target.username}** arkadaş eklendi!`);
+    }
+
+    // TAKAS
+    if (cmd === 'takas') {
+        const target = isSlash ? interaction.options.getUser('kisi') : message.mentions.users.first();
+        const code = isSlash ? interaction.options.getString('item') : args[2];
+        const amount = isSlash ? interaction.options.getInteger('miktar') : parseInt(args[3]);
+        if (!target || target.bot || target.id === authorId) return reply('❌ Geçerli birini etiketle!');
+        if (!amount || amount <= 0 || (user.inventory[code] || 0) < amount) return reply('❌ Yetersiz eşya!');
+        const tData = getUser(target.id);
+        user.inventory[code] -= amount;
+        if (user.inventory[code] <= 0) delete user.inventory[code];
+        tData.inventory[code] = (tData.inventory[code] || 0) + amount;
+        saveDB();
+        return reply(`🔄 **${amount}x ${ITEMS[code]?.name || code}** takas edildi!`);
+    }
+
+    // HEDİYE / GÖNDER
+    if (cmd === 'hediye' || cmd === 'gonder') {
+        const target = isSlash ? interaction.options.getUser('kisi') : message.mentions.users.first();
+        const amount = isSlash ? interaction.options.getInteger('miktar') : parseInt(args[2]);
+        if (!target || target.bot || target.id === authorId) return reply('❌ Geçerli birini etiketle!');
+        if (!amount || amount <= 0 || amount > user.sikke) return reply('❌ Geçersiz miktar!');
+        user.sikke -= amount; const tData = getUser(target.id); tData.sikke += amount;
+        saveDB();
+        return reply(`🎁 **${target.username}**'e **${amount}🪙** gönderildi!`);
+    }
+
+    // KLAN
+    if (cmd === 'klan-kur') {
+        if (user.clan) return reply('❌ Zaten bir klanın var!');
+        if (user.sikke < CLAN_KURULUS) return reply(`❌ ${CLAN_KURULUS}🪙 gerekli!`);
+        const isim = isSlash ? interaction.options.getString('isim') : args.slice(1).join(' ');
+        if (!isim) return reply('❌ Klan adı gerekli!');
+        user.sikke -= CLAN_KURULUS; user.clan = isim; saveDB();
+        return reply(`🏰 **${isim}** klanı kuruldu!`);
+    }
+
+    if (cmd === 'klan') {
+        if (!user.clan) return reply('❌ Bir klanın yok!');
+        const members = Object.entries(db).filter(([id, d]) => d.clan === user.clan);
+        return reply(`🏰 **${user.clan}** — ${members.length} üye`);
+    }
+
+    if (cmd === 'klan-bagis') {
+        if (!user.clan) return reply('❌ Bir klanın yok!');
+        const amount = isSlash ? interaction.options.getInteger('miktar') : parseInt(args[1]);
+        if (!amount || amount <= 0 || amount > user.sikke) return reply('❌ Geçersiz miktar!');
+        user.sikke -= amount; saveDB();
+        return reply(`🏰 Klana **${amount}🪙** bağışladın!`);
+    }
+
+    if (cmd === 'klan-siralama') {
+        const klanlar = {};
+        for (const [id, d] of Object.entries(db)) if (d.clan) klanlar[d.clan] = (klanlar[d.clan] || 0) + (d.sikke + d.banka);
+        const sorted = Object.entries(klanlar).sort((a, b) => b[1] - a[1]).slice(0, 10);
+        const lines = sorted.map(([n, v], i) => `${i + 1}. **${n}** — ${v.toLocaleString('tr-TR')}🪙`).join('\n') || 'Henüz klan yok.';
+        return reply({ embeds: [new EmbedBuilder().setColor('#F1C40F').setTitle('🏰 Klan Sıralaması').setDescription(lines)] });
+    }
+
+    // BORSA
+    if (cmd === 'borsa') {
+        const lines = Object.entries(STOCKS).map(([k, v]) => `\`${k}\` — ${v.name} — **${v.base}🪙**`).join('\n');
+        return reply({ embeds: [new EmbedBuilder().setColor('#3498DB').setTitle('📈 Borsa').setDescription(lines)] });
+    }
+
+    if (cmd === 'al-hisse' || cmd === 'sat-hisse') {
+        const code = (isSlash ? interaction.options.getString('kod') : args[1])?.toUpperCase();
+        const amount = isSlash ? interaction.options.getInteger('miktar') : parseInt(args[2]);
+        const stock = STOCKS[code];
+        if (!stock) return reply('❌ Geçersiz hisse!');
+        if (!amount || amount <= 0) return reply('❌ Geçersiz adet!');
+        if (cmd === 'al-hisse') {
+            const total = stock.base * amount;
+            if (user.sikke < total) return reply('❌ Yetersiz sikke!');
+            user.sikke -= total; user.stocks[code] = (user.stocks[code] || 0) + amount; saveDB();
+            return reply(`📈 **${amount}x ${code}** alındı! (-${total}🪙)`);
+        } else {
+            if ((user.stocks[code] || 0) < amount) return reply('❌ Yetersiz hisse!');
+            user.stocks[code] -= amount; user.sikke += stock.base * amount; saveDB();
+            return reply(`📉 **${amount}x ${code}** satıldı! (+${stock.base * amount}🪙)`);
+        }
+    }
+
+    // BAŞARIMLAR
+    if (cmd === 'ach' || cmd === 'basarim') {
+        const lines = Object.entries(ACHIEVEMENTS).map(([id, a]) => `${user.achievements[id] ? '✅' : '⬜'} **${a.name}** — ${a.desc}`).join('\n');
+        return reply({ embeds: [new EmbedBuilder().setColor('#FFD700').setTitle('🏅 Başarımlar').setDescription(lines.slice(0, 3900))] });
+    }
+
+    // İSTATİSTİK
+    if (cmd === 'istatistik' || cmd === 'stats') {
+        const stats = getTotalStats(user);
+        return reply({ embeds: [new EmbedBuilder().setColor('#9B59B6').setTitle(`📊 ${authorName} • İstatistik`)
+            .addFields(
+                { name: '⚔️ Güç', value: `${stats.power}`, inline: true },
+                { name: '🍀 Şans', value: `+${stats.luck}`, inline: true },
+                { name: '✨ XP Bonusu', value: `+%${stats.xpBonusPercent}`, inline: true },
+                { name: '🏹 Av', value: `${user.hunts}`, inline: true },
+                { name: '⛏️ Maden', value: `${user.mines}`, inline: true },
+                { name: '⚔️ Savaş', value: `${user.wins}G/${user.losses}M`, inline: true }
+            )] });
+    }
+
+    // GEÇMİŞ
+    if (cmd === 'gecmis') {
+        const lines = (user.history || []).slice(0, 10).map(h => `<t:${Math.floor(h.t / 1000)}:R> — ${h.text}`).join('\n') || 'Geçmiş boş.';
+        return reply({ embeds: [new EmbedBuilder().setColor('#95A5A6').setTitle('📜 Son İşlemler').setDescription(lines)] });
+    }
+
+    // KÂR
+    if (cmd === 'kar') {
+        const net = user.totalEarned - user.totalSpent;
+        return reply(`💰 Toplam Kazanç: **${user.totalEarned.toLocaleString('tr-TR')}**\n💸 Toplam Harcama: **${user.totalSpent.toLocaleString('tr-TR')}**\n📊 Net: **${net >= 0 ? '+' : ''}${net.toLocaleString('tr-TR')}**`);
+    }
+
+    // SEZON
+    if (cmd === 'sezon') {
+        return reply('🎫 Sezonluk pass yakında!');
+    }
+
+    // HAVA
+    if (cmd === 'hava') {
+        const h = getTodayWeather();
+        return reply(`${h.name} — ${h.desc}`);
+    }
+
+    // GÜNÜN İTEMİ
+    if (cmd === 'gunun-itemi') {
+        const code = getTodayItem();
+        const item = ITEMS[code];
+        return reply({ embeds: [new EmbedBuilder().setColor('#F1C40F').setTitle('🌟 Günün İtemi')
+            .setDescription(`**${item.name}** (\`${code}\`)\nFiyat: **${item.price.toLocaleString('tr-TR')}🪙**\n*${item.desc}*`)] });
+    }
+
+    // GİZEMLİ KUTU
+    if (cmd === 'gizemli-kutu') {
+        if (user.sikke < 5000) return reply('❌ 5000🪙 gerekli!');
+        user.sikke -= 5000;
+        const reward = Math.floor(Math.random() * 15000);
+        user.sikke += reward; saveDB();
+        return reply(`🎁 Gizemli kutu: **${reward}🪙**!`);
+    }
+
+    // BOZ
+    if (cmd === 'boz') {
+        const code = (isSlash ? interaction.options.getString('kod') : args[1])?.toLowerCase();
+        if ((user.inventory[code] || 0) <= 0) return reply('❌ Bu eşyaya sahip değilsin!');
+        const item = ITEMS[code];
+        const refund = Math.floor(item.price * 0.4);
+        user.inventory[code] -= 1;
+        if (user.inventory[code] <= 0) delete user.inventory[code];
+        user.sikke += refund; saveDB();
+        return reply(`♻️ **${item.name}** parçalandı → **+${refund}🪙**`);
+    }
+
+    // YÜKSELT
+    if (cmd === 'yukselt') {
+        const code = (isSlash ? interaction.options.getString('kod') : args[1])?.toLowerCase();
+        const item = ITEMS[code];
+        if (!item || (user.inventory[code] || 0) <= 0) return reply('❌ Bu eşyaya sahip değilsin!');
+        if (user.sikke < item.price * 2) return reply('❌ Yetersiz sikke!');
+        user.sikke -= item.price * 2;
+        user.sikke += Math.floor(item.price * 0.5); saveDB();
+        return reply(`⚡ **${item.name}** güçlendirildi! (basit ödül)`);
+    }
+
+// ============================================================
+// SİKKE VE SEVİYE SIRALAMASI
+// ============================================================
+
+if (cmd === 'siralama' || cmd === 'top' || cmd === 'sıralama') {
+
+    const mod = (isSlash
+        ? interaction.options.getString('mod')
+        : args[1]) || 'global';
+
+    // İlk mesaj: Sikke sıralaması
+    const sikkeData = await buildLeaderboardEmbed({
+        guild,
+        mode: mod,
+        period: 'tum',
+        type: 'sikke'
+    });
+
+    sikkeData.components = createLeaderboardRows(
+        mod,
+        'tum',
+        'sikke'
+    );
+
+    // İkinci mesaj: Seviye sıralaması
+    const seviyeData = await buildLeaderboardEmbed({
+        guild,
+        mode: mod,
+        period: 'tum',
+        type: 'seviye'
+    });
+
+    seviyeData.components = createLeaderboardRows(
+        mod,
+        'tum',
+        'seviye'
+    );
+
+    let sikkeMsg;
+    let seviyeMsg;
+
+    if (isSlash) {
+        await interaction.reply({
+            ...sikkeData,
+            fetchReply: true
+        });
+
+        sikkeMsg = await interaction.fetchReply();
+
+        await interaction.followUp(seviyeData);
+        seviyeMsg = await interaction.fetchReply();
+    } else {
+        sikkeMsg = await message.reply(sikkeData);
+        seviyeMsg = await message.channel.send(seviyeData);
+    }
+
+    // İki mesajın otomatik döngüleri bağımsızdır.
+    startAutoRotate(client, sikkeMsg, mod, 'sikke');
+    startAutoRotate(client, seviyeMsg, mod, 'seviye');
+
+    return;
+}
+
+// handleCommand fonksiyonunu kapat
+}
+
+// ============================================================================
+// SLASH KOMUT KAYDI
+// ============================================================================
+async function registerSlashCommands() {
+    try {
+        const rest = new REST({ version: '10' }).setToken(TOKEN);
+        const commands = SLASH_COMMANDS.map(c => {
+            const builder = new SlashCommandBuilder().setName(c.name).setDescription(c.description)
+                .setIntegrationTypes([ApplicationIntegrationType.GuildInstall, ApplicationIntegrationType.UserInstall])
+                .setContexts([InteractionContextType.Guild, InteractionContextType.BotDM, InteractionContextType.PrivateChannel]);
+            if (c.options) {
+                for (const opt of c.options) {
+                    if (opt.type === 6) builder.addUserOption(o => o.setName(opt.name).setDescription(opt.description).setRequired(!!opt.required));
+                    else if (opt.type === 4) builder.addIntegerOption(o => o.setName(opt.name).setDescription(opt.description).setRequired(!!opt.required));
+                    else if (opt.type === 3) {
+                        builder.addStringOption(o => {
+                            o.setName(opt.name).setDescription(opt.description).setRequired(!!opt.required);
+                            if (opt.choices) o.addChoices(...opt.choices);
+                            return o;
+                        });
+                    }
+                }
+            }
+            return builder.toJSON();
+        });
+        await rest.put(Routes.applicationCommands(CLIENT_ID), { body: commands });
+        console.log('✅ Slash komutlar kaydedildi.');
+    } catch (e) { console.error('Slash kayıt hatası:', e); }
+}
+
+// ============================================================
+// BAĞIMSIZ SİKKE VE SEVİYE SIRALAMA DÖNGÜLERİ
+// ============================================================
+
+const leaderboardIntervals = new Map();
+
+function startAutoRotate(client, message, mode, type) {
+    const key = message.id;
+
+    if (leaderboardIntervals.has(key)) {
+        clearInterval(leaderboardIntervals.get(key));
+    }
+
+    const periods = ['tum', 'aylik', 'haftalik'];
+    let index = 0;
+
+    const interval = setInterval(async () => {
+        try {
+            index = (index + 1) % periods.length;
+
+            const data = await buildLeaderboardEmbed({
+                guild: message.guild,
+                mode,
+                period: periods[index],
+                type
+            });
+
+            data.components = createLeaderboardRows(
+                mode,
+                periods[index],
+                type
+            );
+
+            await message.edit(data);
+
+        } catch (error) {
+            console.error(`${type} sıralama hatası:`, error);
+            clearInterval(interval);
+            leaderboardIntervals.delete(key);
+        }
+    }, 10000);
+
+    leaderboardIntervals.set(key, interval);
+}
+
+// ============================================================================
+// GEMINI SOHBETİ — DM VE BOT ETİKETİ
+// ============================================================================
+function splitDiscordMessage(text, maxLength = 1900) {
+    const chunks = [];
+    let remaining = String(text || '').trim();
+    while (remaining.length > maxLength) {
+        let cut = remaining.lastIndexOf('\n', maxLength);
+        if (cut < maxLength * 0.5) cut = remaining.lastIndexOf(' ', maxLength);
+        if (cut < maxLength * 0.5) cut = maxLength;
+        chunks.push(remaining.slice(0, cut));
+        remaining = remaining.slice(cut).trim();
+    }
+    if (remaining) chunks.push(remaining);
+    return chunks;
+}
+
+async function sendGeminiReply(message, answer) {
+    const raw = String(answer || '').trim();
+    if (!raw) {
+        await message.reply('🤔 Bu sefer cevap oluşturamadım. Biraz farklı şekilde sorar mısın?');
+        return;
+    }
+
+    // Oyun ansiklopedisindeki eşya listesi için istenen JSON embed formatını destekle.
+    try {
+        const jsonText = raw.startsWith('```json')
+            ? raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '')
+            : raw;
+        const parsed = JSON.parse(jsonText);
+        if (parsed && parsed.embed && typeof parsed.embed === 'object') {
+            const data = parsed.embed;
+            const color = typeof data.color === 'string' ? parseInt(data.color.replace('#', ''), 16) : (data.color || 0xE67E22);
+            const embed = new EmbedBuilder()
+                .setColor(Number.isFinite(color) ? color : 0xE67E22)
+                .setTitle(String(data.title || 'Sikke İmparatorluğu'));
+            if (data.description) embed.setDescription(String(data.description).slice(0, 4000));
+            if (Array.isArray(data.fields)) {
+                embed.addFields(data.fields.slice(0, 25).map(field => ({
+                    name: String(field.name || 'Bilgi').slice(0, 256),
+                    value: String(field.value || '—').slice(0, 1024),
+                    inline: Boolean(field.inline)
+                })));
+            }
+            await message.reply({ embeds: [embed] });
+            return;
+        }
+    } catch (_) {
+        // Yanıt JSON değilse normal metin olarak gönderilir.
+    }
+
+    const chunks = splitDiscordMessage(raw);
+    for (let i = 0; i < chunks.length; i++) {
+        await (i === 0 ? message.reply(chunks[i]) : message.channel.send(chunks[i]));
+    }
+}
+
+async function handleGeminiChat(message, prompt) {
+    // Eşya listelerini Gemini'ye göndermeden doğrudan ITEMS verisinden üret.
+    const normalizedPrompt = normalizeCommand(prompt);
+    const asksForItems = /(item|itemler|esya|esyalar|market|zirh|zirhlar|silah|silahlar|kazma|kazmalar|olta|oltalar|tilsim|tilsimlar|kasa|kasalar|iksir|iksirler|malzeme|malzemeler)/.test(normalizedPrompt)
+        && /(tum|butun|hepsi|listele|liste|neler|goster|gosterir|hangileri|say|saysana|var|nedir|hepsini)/.test(normalizedPrompt);
+    if (asksForItems) {
+        await message.reply(buildItemListPage(0, message.author.id, getItemCategoryFromPrompt(normalizedPrompt)));
+        return;
+    }
+
+    // Pet listesi sorularını Gemini'ye göndermeden gerçek oyun verisinden cevapla.
+    const asksForAllPets = /petler/.test(normalizedPrompt)
+        || (/(tum|butun|hepsi|listele|neler)/.test(normalizedPrompt) && /(pet|hayvan|yoldas)/.test(normalizedPrompt));
+    if (asksForAllPets) {
+        await message.reply(buildPetListPage(0, message.author.id));
+        return;
+    }
+
+    if (!ai) {
+        await message.reply('⚠️ AI sohbeti şu anda yapılandırılmamış. Sunucu yöneticisi `.env` dosyasındaki `GEMINI_API_KEY` değerini kontrol etmeli.');
+        return;
+    }
+
+    const userId = message.author.id;
+    const memoryKey = `${message.guildId || 'dm'}:${userId}`;
+    const lastUsed = aiCooldown.get(memoryKey) || 0;
+    const waitMs = 3500 - (Date.now() - lastUsed);
+    if (waitMs > 0) {
+        await message.reply(`⏳ Bir sonraki mesaj için ${(waitMs / 1000).toFixed(1)} saniye bekle.`);
+        return;
+    }
+    aiCooldown.set(memoryKey, Date.now());
+
+    try {
+        if (typeof message.channel.sendTyping === 'function') {
+            await message.channel.sendTyping().catch(() => {});
+        }
+
+        const user = getUser(userId);
+        const playerStatus = `[OYUNCU DURUMU]\nCüzdan: ${user.sikke || 0} sikke\nBanka: ${user.banka || 0} sikke\nSeviye: ${user.level || 1}\nXP: ${user.xp || 0}\nUnvan: ${user.rank || 'Köylü'}\nGüç: ${user.basePower || 0}\nŞans: ${user.baseLuck || 0}`;
+        const history = aiMemory.get(memoryKey) || [];
+        const contents = [
+            ...history,
+            { role: 'user', parts: [{ text: `${playerStatus}\n\nKULLANICI MESAJI:\n${prompt}` }] }
+        ];
+
+        const response = await ai.models.generateContent({
+            model: AI_MODEL,
+            contents,
+            config: {
+                systemInstruction: getSystemPrompt(),
+                temperature: 0.75,
+                maxOutputTokens: 1400
+            }
+        });
+
+        const answer = response.text || '';
+        if (!answer.trim()) throw new Error('Gemini boş yanıt döndürdü.');
+
+        const updatedHistory = [
+            ...history,
+            { role: 'user', parts: [{ text: prompt }] },
+            { role: 'model', parts: [{ text: answer }] }
+        ].slice(-12);
+        aiMemory.set(memoryKey, updatedHistory);
+        await sendGeminiReply(message, answer);
+    } catch (error) {
+        console.error('Gemini sohbet hatası:', error?.message || error);
+        const status = error?.status || error?.code;
+        if (status === 429) {
+            await message.reply('⚠️ AI sohbetinin kullanım sınırına ulaşıldı. Biraz sonra tekrar dene.');
+        } else if (status === 400 || status === 404) {
+            await message.reply('⚠️ Gemini isteği reddetti. Model adı veya API yapılandırması kontrol edilmeli.');
+        } else if (status === 401 || status === 403) {
+            await message.reply('⚠️ Gemini API anahtarı geçersiz veya bu API için yetkili değil.');
+        } else {
+            await message.reply('⚠️ AI şu anda cevap veremiyor. Biraz sonra tekrar dene.');
+        }
+    }
+}
+
+// ============================================================================
+// OLAY DİNLEYİCİLERİ
+// ============================================================================
+client.once('ready', async () => {
+    console.log(`✅ ${client.user.tag} aktif!`);
+    client.user.setActivity('Sikke İmparatorluğu 👑', { type: 0 });
+
+    // Bot açılır açılmaz Sikke Kralı rolünü tüm sunucularda senkronize et.
+    for (const guild of client.guilds.cache.values()) {
+        await updateKingRole(guild);
+    }
+});
+
+client.on('interactionCreate', async (interaction) => {
+    function playCasinoGame(user, game, amount, reply, saveDB) {
+    let win = false, mult = 2, text = "";
+    
+    if (game === 'yt') { win = Math.random() < 0.5; text = "🪙 **Yazı Tura**"; }
+    else if (game === 'zar') { const r = Math.ceil(Math.random() * 6); win = r >= 4; text = `🎲 **Zar: ${r}**`; }
+    else if (game === 'slot') { win = Math.random() < 0.2; mult = 5; text = "🎰 **Slot**"; }
+    else { win = Math.random() < 0.45; text = "🎲 **Kumar**"; }
+
+    if (win) { 
+        user.sikke += amount * (mult - 1); 
+        user.totalEarned += amount * (mult - 1); 
+    } else { 
+        user.sikke -= amount; 
+        user.totalSpent += amount; 
+    }
+    saveDB();
+    
+    const embed = new EmbedBuilder()
+        .setColor(win ? '#2ECC71' : '#E74C3C')
+        .setTitle(text)
+        .setDescription(win ? `🎉 **Kazandın!**\n+${amount * (mult - 1)}🪙` : `💀 **Kaybettin!**\n-${amount}🪙`)
+        .setFooter({ text: `Kalan: ${user.sikke.toLocaleString('tr-TR')}🪙` });
+
+    return reply({ embeds: [embed] });
+}
+    try {
+        if (interaction.isChatInputCommand()) {
+            const user = getUser(interaction.user.id);
+            await handleCommand({ interaction, cmd: normalizeCommand(interaction.commandName), user });
+        } else if (interaction.isButton()) {
+            const id = interaction.customId;
+            // Şans Oyunları Menüsü Butonları
+            if (id.startsWith('casino_')) {
+                const game = id.replace('casino_', '');
+                const user = getUser(interaction.user.id);
+                
+                // Kullanıcıya bahis miktarını sor (Modal yerine basit mesaj)
+                await interaction.reply({ 
+                    content: `🎲 **${game.toUpperCase()}** oynamak için lütfen bahis miktarını yaz (örn: \`${game} 500\`).`, 
+                    ephemeral: true 
+                });
+                return;
+            }
+            if (id.startsWith('itemlist_')) {
+                const parts = id.split('_');
+                const direction = parts[1];
+                const currentPage = Number(parts[2]) || 0;
+                const ownerId = parts[3];
+                const category = parts[4] === 'all' ? null : parts[4];
+                if (interaction.user.id !== ownerId) {
+                    await interaction.reply({ content: '⛔ Bu eşya listesi başka bir oyuncuya ait. Kendi listen için `!itemler` yaz.', ephemeral: true });
+                    return;
+                }
+                const nextPage = direction === 'next' ? currentPage + 1 : currentPage - 1;
+                await interaction.update(buildItemListPage(nextPage, ownerId, category));
+            } else if (id.startsWith('petlist_')) {
+                const parts = id.split('_');
+                const direction = parts[1];
+                const currentPage = Number(parts[2]) || 0;
+                const ownerId = parts[3];
+                if (interaction.user.id !== ownerId) {
+                    await interaction.reply({ content: '⛔ Bu pet listesi başka bir oyuncuya ait. Kendi listen için `!petler` yaz.', ephemeral: true });
+                    return;
+                }
+                const nextPage = direction === 'next' ? currentPage + 1 : currentPage - 1;
+                await interaction.update(buildPetListPage(nextPage, ownerId));
+            } else if (id.startsWith('help_')) {
+                await interaction.update(buildHelpEmbed(id.replace('help_', '')));
+            } else if (id.startsWith('lbpub_') || id.startsWith('lbpriv_')) {
+                // ID yapısı: prefix_mod_donem_period_type VEYA prefix_mod_period_type
+                const parts = id.split('_');
+                const mode = parts[1];
+                
+                if (parts[2] === 'donem') {
+                    const period = parts[3];
+                    const type = parts[4];
+                    const data = await buildLeaderboardEmbed({ guild: interaction.guild, mode, period, type });
+                    data.components = createLeaderboardRows(mode, period, type, id.startsWith('lbpriv'));
+                    await interaction.update(data);
+                } else {
+                    const period = parts[2];
+                    const type = parts[3];
+                    const data = await buildLeaderboardEmbed({ guild: interaction.guild, mode, period, type });
+                    data.components = createLeaderboardRows(mode, period, type, id.startsWith('lbpriv'));
+                    await interaction.update(data);
+                }
+            }
+        }
+    } catch (e) { console.error('Interaction hatası:', e); }
+});
+
+client.on('messageCreate', async (message) => {
+    if (message.author.bot || !message.guild) return;
+    if (message.author.bot || !message.content) return;
+
+    const mentionPattern = new RegExp(`<@!?${client.user.id}>`, 'g');
+    const wasMentioned = Boolean(client.user && message.mentions.has(client.user));
+    const isDM = !message.guild;
+    const content = message.content.replace(mentionPattern, '').trim();
+    if (!content) return;
+
+    let cmd = null;
+    let args = [];
+    const startsWithPrefix = content.startsWith('!');
+    const parts = (startsWithPrefix ? content.slice(1) : content).trim().split(/\s+/);
+    const candidate = normalizeCommand(parts[0]);
+
+    // DM sohbetinde öneksiz kelimeler komut sayılmaz; ör. "yt" Gemini'ye gider.
+    // DM'de oyun komutları yine "!yt" gibi önekle kullanılabilir. Sunucuda eski öneksiz komut desteği korunur.
+    if (startsWithPrefix) {
+        if (VALID_COMMANDS.has(candidate)) {
+            cmd = candidate;
+            args = parts;
+        } else if (startsWithPrefix) {
+            // Bilinmeyen !komut yazımları AI sohbetine düşmesin; kullanıcıya doğru komut bilgisini ver.
+            await message.reply(`❓ \`${parts[0]}\` komutunu tanımıyorum. Komutları görmek için \`!yardım\` yaz.`);
+            return;
+        }
+    }
+
+    if (cmd) {
+        if (spamCooldown.has(message.author.id) && Date.now() - spamCooldown.get(message.author.id) < 1000) return;
+        spamCooldown.set(message.author.id, Date.now());
+        try {
+            const user = getUser(message.author.id);
+            await handleCommand({ message, args, cmd, user });
+        } catch (e) {
+            console.error('Mesaj komutu hatası:', e);
+            await message.reply('⚠️ Komut çalıştırılırken bir hata oluştu.').catch(() => {});
+        }
+        return;
+    }
+
+    // DM'de normal mesajların tamamı AI'ya gider. Sunucuda yalnızca bot etiketlenince yanıt verir.
+    if (isDM || wasMentioned) {
+        await handleGeminiChat(message, content);
+    }
+});
+
+// ============================================================================
+// BAŞLAT
+// ============================================================================
+registerSlashCommands();
+if (!GEMINI_API_KEY) {
+    console.warn('⚠️ GEMINI_API_KEY bulunamadı. DM/etiket AI sohbeti anahtar eklenene kadar yanıt veremez.');
+}
+
+// ============================================================================
+// SİKKE KRALI — GLOBAL TÜM ZAMANLAR SIRALAMASINA GÖRE OTOMATİK ROL
+// ============================================================================
+const kingRoleUpdateRunning = new Set();
+
+function getGlobalRichestUserId() {
+    let richestId = null;
+    let maxSikke = -1;
+
+    for (const [userId, data] of Object.entries(db)) {
+        if (!data || typeof data !== 'object') continue;
+        const wallet = Number(data.sikke) || 0;
+        const bank = Number(data.banka) || 0;
+        const total = wallet + bank;
+        if (total > maxSikke) {
+            maxSikke = total;
+            richestId = userId;
+        }
+    }
+    return richestId;
+}
+
+async function updateKingRole(guild) {
+    if (!guild) return;
+    if (guild.id !== '1576288516344643827') return;
+    if (kingRoleUpdateRunning.has(guild.id)) return;
+
+    kingRoleUpdateRunning.add(guild.id);
+
+    try {
+        const role = await guild.roles.fetch(KING_ROLE_ID).catch(error => {
+            console.error(`[SIKKE KRALI] ${guild.name}: Rol alınamadı:`, error.message);
+            return null;
+        });
+        if (!role) {
+            console.error(`[SIKKE KRALI] ${guild.name}: ${KING_ROLE_ID} ID'li rol bulunamadı.`);
+            return;
+        }
+
+        const botMember = guild.members.me || await guild.members.fetch(client.user.id).catch(() => null);
+        if (!botMember || !botMember.permissions.has('ManageRoles') || !role.editable) {
+            console.error(`[SIKKE KRALI] ${guild.name}: Botun rolü yönetme yetkisi yok veya Sikke Kralı rolü botun en yüksek rolünün üstünde.`);
+            return;
+        }
+
+        const richestId = getGlobalRichestUserId();
+        if (!richestId) {
+            console.warn('[SIKKE KRALI] Veritabanında sıralanacak oyuncu bulunamadı.');
+            return;
+        }
+
+        // Üyeleri tam çek; cache'e güvenip eski kralı atlama.
+        const members = await guild.members.fetch();
+        const currentKings = members.filter(member => member.roles.cache.has(KING_ROLE_ID));
+        const newKing = members.get(richestId) || await guild.members.fetch(richestId).catch(() => null);
+
+        // Global birinci bu sunucuda değilse sunucudaki eski kral rolünü kaldır.
+        for (const [memberId, member] of currentKings) {
+            if (memberId !== richestId) {
+                try {
+                    await member.roles.remove(role, 'Global Sikke sıralamasında birinci değişti.');
+                    console.log(`[SIKKE KRALI] ${guild.name}: ${member.user.tag} rolü kaldırıldı.`);
+                } catch (error) {
+                    console.error(`[SIKKE KRALI] ${guild.name}: ${member.user.tag} rolü kaldırılamadı:`, error.message);
+                }
+            }
+        }
+
+        if (!newKing) {
+            console.log(`[SIKKE KRALI] ${guild.name}: Global birinci (${richestId}) bu sunucuda üye değil; rol kimseye verilmeyecek.`);
+            return;
+        }
+
+        if (!newKing.roles.cache.has(KING_ROLE_ID)) {
+            try {
+                await newKing.roles.add(role, 'Global Tüm Zamanlar Sikke sıralamasında birinci.');
+                console.log(`[SIKKE KRALI] ${guild.name}: ${newKing.user.tag} Sikke Kralı oldu.`);
+            } catch (error) {
+                console.error(`[SIKKE KRALI] ${guild.name}: ${newKing.user.tag} rolü verilemedi:`, error.message);
+            }
+        }
+    } catch (error) {
+        console.error(`[SIKKE KRALI] ${guild.name} güncelleme hatası:`, error);
+    } finally {
+        kingRoleUpdateRunning.delete(guild.id);
+    }
+}
+
+// İlk kontrol ready olayında yapılır; sonrasında her 60 saniyede bir yenilenir.
+setInterval(async () => {
+    for (const guild of client.guilds.cache.values()) {
+        await updateKingRole(guild);
+        await syncUniversalPetRoles(guild);
+    }
+}, 60 * 1000);
+
+
+async function giveUniversalRole(guild, userId) {
+    if (!guild || guild.id !== '1576288516344643827') return;
+
+    try {
+        const role = await guild.roles.fetch(UNIVERSAL_ROLE_ID);
+
+        if (!role) {
+            console.error('[EVRENSEL PET] Evren İmparatoru rolü bulunamadı!');
+            return;
+        }
+
+        const member = await guild.members.fetch(userId);
+
+        if (!member.roles.cache.has(role.id)) {
+            await member.roles.add(role, 'Evrensel pet kazandı.');
+            console.log(`[EVRENSEL PET] ${member.user.tag} Evren İmparatoru oldu!`);
+        }
+    } catch (error) {
+        console.error('[EVRENSEL PET] Rol verilemedi:', error.message);
+    }
+}
+
+async function syncUniversalPetRoles(guild) {
+    if (!guild || guild.id !== '1576288516344643827') return;
+
+    const universalPets = ['kozmik_ejderha', 'sikke_ejderi'];
+
+    for (const [userId, data] of Object.entries(db)) {
+        const hasUniversalPet = universalPets.some(
+            petId => Number(data.zoo?.[petId] || 0) > 0
+        );
+
+        if (hasUniversalPet) {
+            await giveUniversalRole(guild, userId);
+        }
+    }
+}
+
+client.login(TOKEN);
